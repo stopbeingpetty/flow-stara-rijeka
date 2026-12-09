@@ -11,7 +11,7 @@ const FMT = new Intl.NumberFormat('hr-HR', { minimumFractionDigits: 2, maximumFr
 const FMT_INT = new Intl.NumberFormat('hr-HR', { maximumFractionDigits: 0 });
 const FMT_PCT = new Intl.NumberFormat('hr-HR', { style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 });
 
-const TRX_GROUPS = ['Tekući', 'Nepredviđeni', 'Prihodi', 'Isključi'];
+const TRX_GROUPS = ['Tekući', 'Nepredviđeni', 'Kooperanti', 'Prihodi', 'Isključi'];
 const TRX_TYPES = ['Trošak', 'Prihod', 'Pozajmnica'];
 const TRX_CATEGORIES = ['Knjigovodstvo','Smještaj','Komunalije','Bankovne naknade','Materijal','Leasing','Porez','Pozajmica','Adria Oil','Ostalo','Polo','Pondi','Auto Klub','Mobitel','Osiguranje','e-poslovanje','Liječnički','Prijevoz','Gorivo'];
 
@@ -176,6 +176,7 @@ function showPinModal() {
         m.close();
         toast('Admin mod aktiviran', 'success');
         rerenderActive();
+        sp7PoslijePrijave();
       } else {
         dots.forEach(d => d.classList.add('error'));
         setTimeout(() => { pin = ''; updateDots(); }, 600);
@@ -1039,7 +1040,7 @@ function addNewMonth(onChange) {
 /* ============================================================
    SAVE WRAPPER
    ============================================================ */
-async function saveData() {
+async function saveDataV6() {
   try {
     if (!state.forecast) state.forecast = [];
     if (!state.raspored) state.raspored = [];
@@ -1655,6 +1656,7 @@ function openDayModal(dateStr) {
 
   // Find day or create skeleton
   let day = state.hours[activeMonth].days.find(d => d.date === dateStr);
+  const dayIsNew7 = !day;
   if (!day) {
     const dn = DAY_NAMES_HR[new Date(dateStr).getDay()];
     day = { date: dateStr, day_name: dn, note: '', workers: {} };
@@ -1687,7 +1689,7 @@ function openDayModal(dateStr) {
   // Date display
   const dt = new Date(dateStr);
   const dayName = DAY_NAMES_HR[dt.getDay()];
-  const dateLabel = `${dt.getDate()}. ${MONTH_NAMES_HR[dt.getMonth()]} ${dt.getFullYear()}`;
+  const dateLabel = `${dt.getDate()}. ${MONTH_GEN_HR[dt.getMonth()]} ${dt.getFullYear()}.`;
 
   // Adjacent dates for nav
   const monthDays = daysInMonth(activeMonth);
@@ -1698,6 +1700,7 @@ function openDayModal(dateStr) {
   const html = `
     <div class="modal-title">${dateLabel} · <em style="color: var(--muted); font-style: italic; font-weight: 400;">${dayName}</em></div>
     <div class="modal-sub">Tab za navigaciju · ⌘+←/→ za prethodni/sljedeći dan · Esc za zatvaranje</div>
+    ${(dayIsNew7 && workers.some(w => prijedlogSati7(w, dateStr) > 0)) ? `<div class="hp7-hint"><span class="hp7-dot"></span><span>Sati, marenda i projekt su <strong>prijedlog</strong>. Promijeni što treba i spremi: dan se računa tek kad je spremljen.</span></div>` : ''}
 
     <div class="day-modal-grid">
       <div class="field" style="grid-column: 1 / -1; margin-bottom: 8px;">
@@ -1717,22 +1720,25 @@ function openDayModal(dateStr) {
           // Auto-suggest projekt iz prethodnog dana ako prazan i nemamo unos
           const suggestedProj = wd.project || (prevDay?.workers?.[w.name]?.project) || '';
           const isSuggestion = !wd.project && suggestedProj;
+          const pH7 = dayIsNew7 ? prijedlogSati7(w, dateStr) : 0;
+          const pM7 = pH7 > 0 ? (Number(w.marenda) || 0) : 0;
+          const pP7 = (dayIsNew7 && pH7 > 0 && !suggestedProj) ? zadnjiProjekt7(w.name, dateStr) : '';
           return `
             <div class="day-worker-row">
               <div class="dw-name">${escapeHtml(w.name)}${dmOff.has(w.name) ? '<span class="wp-caption">van perioda rada</span>' : ''}</div>
-              <input class="input dw-proj ${isSuggestion ? 'is-suggestion' : ''}" list="day-projects"
+              <input class="input dw-proj ${(isSuggestion || pP7) ? 'is-suggestion' : ''}" list="day-projects"
                      data-w="${escapeHtml(w.name)}" data-f="project"
-                     value="${escapeHtml(suggestedProj)}"
+                     value="${escapeHtml(suggestedProj || pP7)}"
                      placeholder="Projekt"
                      tabindex="${2 + i * 3}">
-              <input class="input dw-hours" type="number" step="0.5" inputmode="decimal"
+              <input class="input dw-hours ${pH7 > 0 ? 'is-suggestion' : ''}" type="number" step="0.5" inputmode="decimal"
                      data-w="${escapeHtml(w.name)}" data-f="hours"
-                     value="${wd.hours || ''}"
+                     value="${wd.hours || pH7 || ''}"
                      placeholder="0"
                      tabindex="${3 + i * 3}">
-              <input class="input dw-mar" type="number" step="0.5" inputmode="decimal"
+              <input class="input dw-mar ${pM7 > 0 ? 'is-suggestion' : ''}" type="number" step="0.5" inputmode="decimal"
                      data-w="${escapeHtml(w.name)}" data-f="marenda"
-                     value="${wd.marenda || ''}"
+                     value="${wd.marenda || pM7 || ''}"
                      placeholder="0"
                      tabindex="${4 + i * 3}">
             </div>
@@ -1785,7 +1791,7 @@ function openDayModal(dateStr) {
   });
 
   // Suggestion class drops on input (no longer suggestion once edited)
-  m.root.querySelectorAll('.dw-proj.is-suggestion').forEach(inp => {
+  m.root.querySelectorAll('.dw-proj.is-suggestion, .dw-hours.is-suggestion, .dw-mar.is-suggestion').forEach(inp => {
     inp.addEventListener('input', () => inp.classList.remove('is-suggestion'), { once: true });
   });
 
@@ -1927,9 +1933,9 @@ function renderTrx() {
   const items = (state.trx[activeMonth] || []).slice().sort((a, b) => a.date.localeCompare(b.date));
 
   const byGroup = items.reduce((a, t) => { a[t.group || 'Ostalo'] = (a[t.group || 'Ostalo'] || 0) + t.amount; return a; }, {});
-  const byCat = items.filter(t => t.group !== 'Prihodi' && t.group !== 'Isključi').reduce((a, t) => { a[t.category || 'Ostalo'] = (a[t.category || 'Ostalo'] || 0) + t.amount; return a; }, {});
+  const byCat = items.filter(t => t.group !== 'Prihodi' && t.group !== 'Isključi').reduce((a, t) => { const kat7 = t.category || (t.group === 'Kooperanti' ? 'Kooperanti' : 'Ostalo'); a[kat7] = (a[kat7] || 0) + t.amount; return a; }, {});
 
-  const totalTroskovi = (byGroup['Tekući'] || 0) + (byGroup['Nepredviđeni'] || 0);
+  const totalTroskovi = (byGroup['Tekući'] || 0) + (byGroup['Nepredviđeni'] || 0) + (byGroup['Kooperanti'] || 0);
   const totalPrihodi = byGroup['Prihodi'] || 0;
   const neto = totalPrihodi - totalTroskovi;
 
@@ -1969,12 +1975,19 @@ function renderTrx() {
         <div class="stat-value">${eur(byGroup['Nepredviđeni'] || 0, 0)}</div>
         <div class="stat-sub">${items.filter(t => t.group === 'Nepredviđeni').length} transakcija</div>
       </div>
+      ${items.some(t => t.group === 'Kooperanti') ? `<div class="kpi-cell">
+        <div class="stat-label">Kooperanti</div>
+        <div class="stat-value">${eur(byGroup['Kooperanti'] || 0, 0)}</div>
+        <div class="stat-sub">${items.filter(t => t.group === 'Kooperanti').length} transakcija</div>
+      </div>` : ''}
       <div class="kpi-cell">
         <div class="stat-label">Neto (ovaj mj.)</div>
         <div class="stat-value ${neto < 0 ? 'negative' : 'positive'}">${eur(neto, 0)}</div>
-        <div class="stat-sub">prihodi − troškovi</div>
+        <div class="stat-sub">prihodi − transakcije s ovog popisa</div>
       </div>
     </div>
+
+    ${trx7NapomenaHtml(activeMonth)}
 
     <div class="grid grid-cf" style="margin-bottom: 24px;">
       <div class="card">
@@ -1990,7 +2003,7 @@ function renderTrx() {
         <div class="card-head">
           <div>
             <div class="card-title">Po grupi</div>
-            <div class="card-sub">Tekući vs. nepredviđeni vs. prihodi</div>
+            <div class="card-sub">Tekući, nepredviđeni, kooperanti i prihodi</div>
           </div>
         </div>
         <div class="chart-box"><canvas id="trx-chart-grp"></canvas></div>
@@ -2059,6 +2072,7 @@ function renderTrx() {
 
   // Bind month picker
   bindMonthPicker(panel, activeMonth, (m) => { activeMonth = m; renderTrx(); }, { allowAdd: true });
+  panel.querySelector('#trx7-razrada')?.addEventListener('click', () => openMonthDetail(activeMonth));
 
   // View toggle
   panel.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => {
@@ -2117,24 +2131,27 @@ function renderTrx() {
           backgroundColor: grpEntries.map(e => {
             return e[0] === 'Prihodi' ? cssVar('--positive')
               : e[0] === 'Tekući' ? cssVar('--acc-cashflow')
+              : e[0] === 'Kooperanti' ? '#8f5fd0'
               : cssVar('--acc-trx');
           }),
           borderRadius: 6,
         }],
       },
-      options: { ...chartOpts({ legend: false, money: true }), indexAxis: 'y' },
+      options: trx7GrpOpts(),
     });
   }
 }
 
 function renderTrxYear() {
-  const months = allMonths();
+  const months = god7Mjeseci();
+  if (!months.length) return trx7GodinaPrazna();
+  const trx7Kat = (t) => t.category || (t.group === 'Kooperanti' ? 'Kooperanti' : 'Bez kategorije');
   // Build category × month matrix (only Tekući + Nepredviđeni)
-  const categories = Array.from(new Set(months.flatMap(k => (state.trx[k] || []).filter(t => t.group === 'Tekući' || t.group === 'Nepredviđeni').map(t => t.category || 'Bez kategorije')))).sort();
+  const categories = Array.from(new Set(months.flatMap(k => (state.trx[k] || []).filter(t => t.group === 'Tekući' || t.group === 'Nepredviđeni' || t.group === 'Kooperanti').map(t => trx7Kat(t))))).sort();
   const matrix = categories.map(c => {
     const row = { category: c, byMonth: {}, total: 0 };
     for (const k of months) {
-      const sum = (state.trx[k] || []).filter(t => (t.category || 'Bez kategorije') === c && (t.group === 'Tekući' || t.group === 'Nepredviđeni')).reduce((a, t) => a + t.amount, 0);
+      const sum = (state.trx[k] || []).filter(t => trx7Kat(t) === c && (t.group === 'Tekući' || t.group === 'Nepredviđeni' || t.group === 'Kooperanti')).reduce((a, t) => a + t.amount, 0);
       row.byMonth[k] = sum;
       row.total += sum;
     }
@@ -2151,10 +2168,11 @@ function renderTrxYear() {
   panel.innerHTML = `
     <div class="page-head">
       <div class="page-title-block">
-        <div class="page-eyebrow">YTD · Godina 2026</div>
+        <div class="page-eyebrow">Od početka godine · ${god7Aktivna()}</div>
         <h1 class="page-title">Troškovi <em>· godišnji</em></h1>
       </div>
       <div class="page-actions">
+        ${god7Html()}
         <div class="toggle">
           <button data-view="month">Mjesec</button>
           <button class="active" data-view="year">Godišnji</button>
@@ -2164,16 +2182,18 @@ function renderTrxYear() {
 
     <div class="kpi-row" style="margin-bottom: 24px;">
       <div class="kpi-cell">
-        <div class="stat-label">Prihodi YTD</div>
+        <div class="stat-label">Prihodi ${god7Aktivna()}</div>
         <div class="stat-value positive">${eur(grandPrihodi, 0)}</div>
       </div>
       <div class="kpi-cell">
-        <div class="stat-label">Troškovi YTD</div>
+        <div class="stat-label">Troškovi ${god7Aktivna()}</div>
         <div class="stat-value">${eur(grandTroskovi, 0)}</div>
+        <div class="stat-sub">transakcije s računa · bez STO računa i radnika</div>
       </div>
       <div class="kpi-cell">
-        <div class="stat-label">Neto YTD</div>
+        <div class="stat-label">Neto ${god7Aktivna()}</div>
         <div class="stat-value ${grandPrihodi - grandTroskovi < 0 ? 'negative' : 'positive'}">${eur(grandPrihodi - grandTroskovi, 0)}</div>
+        <div class="stat-sub">prihodi − transakcije · cijela slika je u Cashflowu</div>
       </div>
       <div class="kpi-cell">
         <div class="stat-label">Ukupno transakcija</div>
@@ -2185,7 +2205,7 @@ function renderTrxYear() {
       <div class="card-head">
         <div>
           <div class="card-title">Distribucija po kategoriji</div>
-          <div class="card-sub">YTD ukupno · samo troškovi</div>
+          <div class="card-sub">Ukupno ${god7Aktivna()} · samo troškovi</div>
         </div>
       </div>
       <div class="chart-box tall"><canvas id="trx-y-chart"></canvas></div>
@@ -2195,7 +2215,7 @@ function renderTrxYear() {
       <div class="card-head">
         <div>
           <div class="card-title">Matrica · kategorija × mjesec</div>
-          <div class="card-sub">€ po kategoriji po mjesecu (Tekući + Nepredviđeni)</div>
+          <div class="card-sub">€ po kategoriji po mjesecu (Tekući, Nepredviđeni i Kooperanti)</div>
         </div>
       </div>
       <div class="table-scroll">
@@ -2250,6 +2270,8 @@ function renderTrxYear() {
     renderTrx();
   }));
 
+  god7Bind(panel, renderTrx);
+
   // Donut by category YTD
   if (matrix.length) {
     const ctx = document.getElementById('trx-y-chart');
@@ -2292,6 +2314,7 @@ function groupPill(g) {
   if (g === 'Prihodi') return `<span class="pill green">${g}</span>`;
   if (g === 'Tekući') return `<span class="pill blue">${g}</span>`;
   if (g === 'Nepredviđeni') return `<span class="pill red">${g}</span>`;
+  if (g === 'Kooperanti') return `<span class="pill purple">${g}</span>`;
   if (g === 'Isključi') return `<span class="pill gray">${g}</span>`;
   return `<span class="pill gray">${g || '—'}</span>`;
 }
@@ -2407,9 +2430,9 @@ function renderSto() {
   const projects = items.reduce((a, t) => { a[t.project || 'Bez projekta'] = (a[t.project || 'Bez projekta'] || 0) + t.amount; return a; }, {});
   const projEntries = Object.entries(projects).sort((a, b) => b[1] - a[1]);
 
-  // YTD by project
+  // Ukupno u godini otvorenog mjeseca, po projektu
   const ytdProj = {};
-  for (const k of allMonths()) {
+  for (const k of god7Mjeseci(activeMonth.slice(0, 4))) {
     for (const t of (state.sto[k] || [])) {
       ytdProj[t.project || 'Bez projekta'] = (ytdProj[t.project || 'Bez projekta'] || 0) + t.amount;
     }
@@ -2457,7 +2480,7 @@ function renderSto() {
         <div class="stat-value">${projEntries.length}</div>
       </div>
       <div class="kpi-cell">
-        <div class="stat-label">YTD ukupno</div>
+        <div class="stat-label">Ukupno ${activeMonth.slice(0, 4)}</div>
         <div class="stat-value">${eur(ytdTotal, 0)}</div>
       </div>
     </div>
@@ -2467,7 +2490,7 @@ function renderSto() {
         <div class="card-head">
           <div>
             <div class="card-title">Mjesečni trend</div>
-            <div class="card-sub">STO troškovi po mjesecu (YTD)</div>
+            <div class="card-sub">STO troškovi po mjesecu · ${activeMonth.slice(0, 4)}</div>
           </div>
         </div>
         <div class="chart-box"><canvas id="sto-chart-trend"></canvas></div>
@@ -2604,7 +2627,7 @@ function renderSto() {
   }
 
   // Trend chart
-  const months = allMonths();
+  const months = god7Mjeseci(activeMonth.slice(0, 4));
   const monthlyTotals = months.map(k => (state.sto[k] || []).reduce((a, t) => a + t.amount, 0));
   const ctx1 = document.getElementById('sto-chart-trend');
   charts.stoTrend = new Chart(ctx1, {
@@ -2625,8 +2648,9 @@ function renderSto() {
 }
 
 function renderStoYear() {
-  const projects = Array.from(new Set(allMonths().flatMap(k => (state.sto[k] || []).map(t => t.project || 'Bez projekta')))).sort();
-  const months = allMonths();
+  const months = god7Mjeseci();
+  if (!months.length) return sto7GodinaPrazna();
+  const projects = Array.from(new Set(months.flatMap(k => (state.sto[k] || []).map(t => t.project || 'Bez projekta')))).sort();
   // Build matrix
   const matrix = projects.map(p => {
     const row = { project: p, byMonth: {}, total: 0 };
@@ -2648,9 +2672,10 @@ function renderStoYear() {
     <div class="sto-section-head">
       <div>
         <div class="eyebrow">Godišnji pregled</div>
-        <div class="section-title">Materijal <em>· 2026</em></div>
+        <div class="section-title">Materijal <em>· ${god7Aktivna()}</em></div>
       </div>
       <div class="page-actions">
+        ${god7Html()}
         <div class="toggle">
           <button data-view="month">Mjesec</button>
           <button class="active" data-view="year">Godišnji</button>
@@ -2661,7 +2686,7 @@ function renderStoYear() {
     <div class="flourish">
       <div class="flourish-grid">
         <div>
-          <div class="eyebrow" style="margin-bottom: 12px;">YTD UKUPNO · STO MATERIJAL</div>
+          <div class="eyebrow" style="margin-bottom: 12px;">UKUPNO ${god7Aktivna()} · STO MATERIJAL</div>
           <div class="flourish-stat" style="color: var(--ink);">
             <span class="currency">€</span>${FMT_INT.format(Math.floor(grandTotal))}<em>,${(grandTotal % 1).toFixed(2).slice(2)}</em>
           </div>
@@ -2678,7 +2703,7 @@ function renderStoYear() {
       <div class="card-head">
         <div>
           <div class="card-title">Distribucija po projektu</div>
-          <div class="card-sub">YTD ukupno</div>
+          <div class="card-sub">Ukupno ${god7Aktivna()}</div>
         </div>
       </div>
       <div class="chart-box tall"><canvas id="sto-y-chart"></canvas></div>
@@ -2729,6 +2754,8 @@ function renderStoYear() {
     renderSto();
   }));
   bindStoStanje(panel);
+
+  god7Bind(panel, renderSto);
 
   // Donut by project YTD
   const ctx = document.getElementById('sto-y-chart');
@@ -6162,6 +6189,8 @@ function renderSettings() {
       ${isAdmin ? '<div style="margin-top: 16px;"><button class="btn btn-primary" id="save-workers">Spremi promjene radnika</button></div>' : ''}
     </div>
 
+    ${hp7PostavkeHtml()}
+
     <div class="card" style="margin-bottom: 24px;">
       <div class="card-head">
         <div>
@@ -6263,6 +6292,7 @@ function renderSettings() {
     }
   });
   bindPravilaCard(panel);
+  hp7BindPostavke(panel);
   if (isAdmin) {
     panel.querySelector('#save-general')?.addEventListener('click', async () => {
       const limit = parseEUAmount(panel.querySelector('#set-limit').value) || 30000;
@@ -6331,6 +6361,7 @@ function renderSettings() {
         const text = await f.text();
         const newData = JSON.parse(text);
         state = newData;
+        koopMigracija7();
         if (await saveData()) {
           toast('Podaci uspješno vraćeni', 'success');
           rerenderActive();
@@ -6375,11 +6406,11 @@ function downloadXlsx() {
   const cfRows = [
     ['Stara Rijeka d.o.o. · Cashflow ' + new Date().toISOString().slice(0,10)],
     [],
-    ['Mjesec', 'Prihodi', 'Tekući', 'Nepredv.', 'STO', 'Radnici', 'Troškovi UK', 'Neto'],
+    ['Mjesec', 'Prihodi', 'Tekući', 'Nepredv.', 'Kooperanti', 'STO', 'Radnici', 'Troškovi UK', 'Neto'],
   ];
   for (const k of months) {
     const s = summary[k];
-    cfRows.push([monthLabel(k), s.prihodi, s.tekuci, s.nepredvideni, s.sto, s.radnici, s.troskoviUkupno, s.neto]);
+    cfRows.push([monthLabel(k), s.prihodi, s.tekuci, s.nepredvideni, s.kooperanti, s.sto, s.radnici, s.troskoviUkupno, s.neto]);
   }
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(cfRows), 'CASHFLOW');
 
@@ -6493,7 +6524,7 @@ const DEFAULT_FORECAST_SEED = [
 ];
 
 let forecastView = 'month';  // 'month' | 'year'
-let forecastYear = 2026;     // godina za year view
+let forecastYear = new Date().getFullYear();     // godina za year view
 
 function ensureForecast() {
   if (!state.forecast) state.forecast = [];
@@ -6768,7 +6799,7 @@ function renderForecastYear(panel) {
         <div class="stat-sub">${itemsInYear.length} stavki</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Stvarno YTD (Tekući)</div>
+        <div class="stat-label">Stvarno ${year} (Tekući)</div>
         <div class="stat-value">${actualYearTotal ? eur(actualYearTotal, 0) : '—'}</div>
         <div class="stat-sub">${actualYearTotal ? 'iz Trx tab-a' : 'nema podataka'}</div>
       </div>
@@ -7885,7 +7916,9 @@ const DEFAULT_PDV_PRAVILA = [
   { id: 'generali', naziv: 'Generali Osiguranje', sto: 'Osiguranje', match: ['generali'], pdv: 'bez', kamo: 'rezija', kat: 'Osiguranje', grupa: 'Tekući', partner: 'Generali Osiguranje', status: 'zakon', napomena: 'Osiguranje je oslobođeno PDV-a', vrsta: 'tekuci' },
   { id: 'pbz', naziv: 'PBZ', sto: 'Kamate i naknade', match: ['=pbz', 'privredna banka'], pdv: 'bez', kamo: 'rezija', kat: 'Bankovne naknade', grupa: 'Tekući', partner: 'PBZ', status: 'zakon', napomena: 'Bankovne usluge oslobođene su PDV-a. Rata kredita ne ulazi u režiju.', vrsta: 'tekuci' },
   { id: 'porezna', naziv: 'Porezna uprava', sto: 'PDV, porez na dobit', match: ['porezna', 'ministarstvo financija'], pdv: 'bez', kamo: 'ne', kat: 'Porez', grupa: 'Tekući', partner: 'Porezna uprava', status: 'zakon', napomena: 'Uplata PDV-a i akontacija poreza na dobit ne ulaze u režiju', vrsta: 'tekuci' },
-  { id: 'operor', naziv: 'Operor Gradnja d.o.o.', sto: 'Podizvođač', match: ['operor'], pdv: 'bez', kamo: 'projekt', kat: 'Podizvođač', grupa: 'Nepredviđeni', partner: 'Operor Gradnja d.o.o.', status: 'odluceno', napomena: 'Prijenos porezne obveze. Ide na projekt na kojem je radio.', vrsta: 'nepredvideni' },
+  { id: 'operor', naziv: 'Operor Gradnja d.o.o.', sto: 'Podizvođač', match: ['operor'], pdv: 'bez', kamo: 'projekt', kat: 'Podizvođač', grupa: 'Kooperanti', partner: 'Operor Gradnja d.o.o.', status: 'odluceno', napomena: 'Prijenos porezne obveze. Ide na projekt na kojem je radio.', vrsta: 'kooperanti' },
+  { id: 'dmbau', naziv: 'DM Bau d.o.o.', sto: 'Kooperant', match: ['dm bau'], pdv: 'bez', kamo: 'projekt', kat: 'Kooperant', grupa: 'Kooperanti', partner: 'DM Bau d.o.o.', status: 'provjeriti', napomena: 'Ide na projekt na kojem je radio. PDV provjeriti na računu.', vrsta: 'kooperanti' },
+  { id: 'stanic', naziv: 'Fasade Stanić', sto: 'Kooperant', match: ['fasade stanic'], pdv: 'bez', kamo: 'projekt', kat: 'Kooperant', grupa: 'Kooperanti', partner: 'Fasade Stanić', status: 'provjeriti', napomena: 'Ide na projekt na kojem je radio. PDV provjeriti na računu.', vrsta: 'kooperanti' },
   { id: 'materijal', naziv: 'B.C. Commerce, Malin Promet, Jadran-Impex, Förch, Semmler, Oling, Vulkal', sto: 'Materijal', match: ['b.c. commerce', 'bc commerce', 'malin promet', 'jadran-impex', 'jadran impex', 'jadramp', 'forch', 'semmler', '=oling', '=orling', 'vulkal'], pdv: 'p25', kamo: 'rezija', kat: 'Materijal', grupa: 'Nepredviđeni', status: 'provjeriti', napomena: 'Na projekt kad je za jedno gradilište, inače režija', vrsta: 'nepredvideni' },
   { id: 'autoklub', naziv: 'Autoklub Rijeka, Auto Klub', sto: 'Tehnički pregled', match: ['auto klub', 'autoklub', 'akri stp', 'akr stp'], pdv: 'p25h', kamo: 'rezija', kat: 'Tehnički pregled', grupa: 'Nepredviđeni', status: 'provjeriti', napomena: 'Pristojbe na istom računu nemaju PDV', vrsta: 'nepredvideni' },
   { id: 'odvjetnik', naziv: 'Odvjetnik Toni Primorac', sto: 'Pravne usluge', match: ['primorac'], pdv: 'p25', kamo: 'rezija', kat: 'Pravne usluge', grupa: 'Nepredviđeni', status: 'provjeriti', napomena: '1.031,25 € = 825,00 € + 25 %', vrsta: 'nepredvideni' },
@@ -7902,7 +7935,7 @@ const KAMO_NAZIV = { rezija: 'režija', projekt: 'na projekt', ulaganje: 'ulagan
 function pdvPravila() {
   return (state && Array.isArray(state.pdvPravila) && state.pdvPravila.length) ? state.pdvPravila : DEFAULT_PDV_PRAVILA;
 }
-function praviloZaNaziv(name) {
+function praviloZaNazivV6(name) {
   const n = srNorm(name);
   if (!n) return null;
   for (const r of pdvPravila()) {
@@ -7923,13 +7956,13 @@ function trxPdvMode(t) {
 /* dest: rezija · projekt · projekt-bez (ide na projekt, ali projekt nije odabran) · ulaganje · ne · null (nije trošak) */
 function trxDestInfo(t) {
   if (!t || t.type !== 'Trošak') return { dest: null };
-  if (t.group !== 'Tekući' && t.group !== 'Nepredviđeni') return { dest: null };
+  if (t.group !== 'Tekući' && t.group !== 'Nepredviđeni' && t.group !== 'Kooperanti') return { dest: null };
   if (t.dest === 'projekt') return { dest: t.proj ? 'projekt' : 'projekt-bez', izvor: 'rucno' };
   if (t.dest === 'rezija' || t.dest === 'ulaganje' || t.dest === 'ne') return { dest: t.dest, izvor: 'rucno' };
   if (TRX_NE_KATEGORIJE.has(srNorm(t.category))) return { dest: 'ne', izvor: 'kategorija' };
   const r = praviloZaNaziv(t.partner);
   if (r && r.kamo) return { dest: r.kamo === 'projekt' ? 'projekt-bez' : r.kamo, izvor: 'pravilo', pravilo: r };
-  return { dest: 'rezija', izvor: 'grupa' };
+  return t.group === 'Kooperanti' ? { dest: 'projekt-bez', izvor: 'grupa' } : { dest: 'rezija', izvor: 'grupa' };
 }
 const monthIdx = (key) => { const [y, m] = String(key).split('-').map(Number); return y * 12 + (m - 1); };
 const dayDiff = (a, b) => Math.round((new Date(a + 'T12:00:00') - new Date(b + 'T12:00:00')) / 86400000);
@@ -8108,9 +8141,10 @@ function computeCashflowSummary() {
   const months = allMonths();
   const summary = {};
   for (const key of months) {
-    const s = { prihodi: 0, tekuci: 0, nepredvideni: 0, pozajmica: 0, placeUTroskovima: 0 };
+    const s = { prihodi: 0, tekuci: 0, nepredvideni: 0, kooperanti: 0, pozajmica: 0, placeUTroskovima: 0 };
     for (const t of (state.trx[key] || [])) {
       if (t.group === 'Prihodi') s.prihodi += t.amount;
+      else if (t.group === 'Kooperanti') s.kooperanti += Number(t.amount) || 0;
       else if (t.group === 'Tekući' || t.group === 'Nepredviđeni') {
         if (trxJePlaca(t)) { s.placeUTroskovima += Number(t.amount) || 0; continue; }
         if (t.group === 'Tekući') s.tekuci += t.amount;
@@ -8121,7 +8155,7 @@ function computeCashflowSummary() {
     const pl = placeZaMjesec(key);
     s.radnici = pl.rad;
     s.radniciRazrada = pl;
-    s.troskoviUkupno = s.tekuci + s.nepredvideni + s.sto + s.radnici;
+    s.troskoviUkupno = s.tekuci + s.nepredvideni + s.kooperanti + s.sto + s.radnici;
     s.neto = s.prihodi - s.troskoviUkupno;
     summary[key] = s;
   }
@@ -9213,6 +9247,8 @@ function trxChipsHtml(t) {
     else if (d.dest === 'ulaganje') out.push(`<span class="pill purple">ulaganje · ${Math.max(1, Math.round(Number(t.ulaganjeMj) || 60))} mj.</span>`);
     else if (t.dest === 'ne') out.push('<span class="pill gray">ne ide u projekte</span>');
     if (PDV_PRESETS[t.pdv]) out.push(`<span class="pill gray" title="PDV odabran za ovaj račun">${PDV_PRESETS[t.pdv].kratko}</span>`);
+    const pc7 = trx7PlacaChip(t);
+    if (pc7) out.push(pc7);
   } else if (t.type === 'Prihod' && t.proj) {
     out.push(t.proj === '__ne__' ? '<span class="pill gray">nije za projekt</span>' : `<span class="pill brown">→ ${escapeHtml(t.proj)}</span>`);
   }
@@ -9363,16 +9399,23 @@ function trxModal(idx = null) {
   });
   let prihodProj = t0.proj || '';
   let prihodPdv = '';
+  let pritisak7 = false;
+  m.root.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest || !e.target.closest('.modal-actions button')) return;
+    pritisak7 = true;
+    setTimeout(() => { pritisak7 = false; }, 500);
+  }, true);
   const renderV4 = () => {
+    if (pritisak7) return;
     const t = cur();
-    if (t.type === 'Trošak' && (t.group === 'Tekući' || t.group === 'Nepredviđeni')) {
+    if (t.type === 'Trošak' && (t.group === 'Tekući' || t.group === 'Nepredviđeni' || t.group === 'Kooperanti')) {
       const pm = trxPdvMode({ ...t, pdv: pdvOverride || undefined });
       const P = PDV_PRESETS[pm.mode];
       const izvorTxt = pm.izvor === 'racun' ? 'odabrano za ovaj račun' : (pm.izvor === 'pravilo' ? `pravilo partnera: ${pm.pravilo.naziv}` : 'nema pravila za partnera: ništa se ne vraća');
       const tAuto = { ...t, dest: undefined, proj: undefined };
       const auto = trxDestInfo(tAuto);
       const destEff = dest || (auto.dest === 'projekt-bez' ? 'projekt' : auto.dest);
-      const autoTxt = !dest ? (auto.izvor === 'pravilo' ? `prema pravilu partnera (${auto.pravilo.naziv})` : (auto.izvor === 'kategorija' ? `prema kategoriji ${t.category}` : 'tekući i nepredviđeni troškovi idu u režiju')) : 'odabrano za ovu transakciju';
+      const autoTxt = !dest ? (auto.izvor === 'pravilo' ? `prema pravilu partnera (${auto.pravilo.naziv})` : (auto.izvor === 'kategorija' ? `prema kategoriji ${t.category}` : (t.group === 'Kooperanti' ? 'kooperanti idu na projekt' : 'tekući i nepredviđeni troškovi idu u režiju'))) : 'odabrano za ovu transakciju';
       const uc = v4KamoUcinak(t, destEff, proj, ulMj, pm.mode);
       box.innerHTML = `
         <div class="v4-pdvrow">
@@ -9419,7 +9462,12 @@ function trxModal(idx = null) {
     renderV4();
   });
   groupSel.addEventListener('change', renderV4);
-  m.root.querySelector('#t-partner').addEventListener('change', renderV4);
+  let grupaRucno7 = idx !== null;
+  groupSel.addEventListener('change', () => { grupaRucno7 = true; });
+  m.root.querySelector('#t-partner').addEventListener('change', () => {
+    if (!grupaRucno7 && typeSel.value === 'Trošak' && (groupSel.value === 'Tekući' || groupSel.value === 'Nepredviđeni') && jeKooperant7(m.root.querySelector('#t-partner').value)) groupSel.value = 'Kooperanti';
+    renderV4();
+  });
   m.root.querySelector('#t-amount').addEventListener('blur', renderV4);
   m.root.querySelector('#t-category').addEventListener('change', renderV4);
   m.root.querySelector('#t-date').addEventListener('blur', renderV4);
@@ -9472,6 +9520,7 @@ function trxModal(idx = null) {
       const snap = JSON.stringify(state);
       if (newT.type === 'Trošak') {
         if (pdvOverride) newT.pdv = pdvOverride; else delete newT.pdv;
+        if (jeKooperant7(newT.partner)) newT.koop7 = 1;
         if (destTouched) {
           if (dest === 'projekt' && !proj) { toast('Odaberi projekt ili drugo odredište', 'error'); return; }
           newT.dest = dest;
@@ -9945,6 +9994,7 @@ function v4PravilaCardHtml() {
       </div>` : ''}
       ${sekcija('tekuci', 'Tekući troškovi', 'pravilo vrijedi za svaki račun tog partnera')}
       ${sekcija('nepredvideni', 'Nepredviđeni troškovi', 'idu u režiju, osim ako se stave na projekt ili u ulaganje')}
+      ${sekcija('kooperanti', 'Kooperanti', 'idu na projekt na kojem su radili; u Cashflowu su zasebna skupina')}
       <div class="pick-h" style="margin-top: 22px;">Ne ulazi u režiju</div>
       <div class="v4-ne">
         <div><strong>Uplata PDV-a i akontacija poreza na dobit</strong><span>PDV je već oduzet od uplata investitora, a porez na dobit plaća se iz zarade.</span></div>
@@ -9979,7 +10029,7 @@ function praviloModal(idx) {
       <div class="field"><label class="field-label">Kategorija u Troškovima</label><input class="input" id="pr-kat" value="${escapeHtml(r.kat || '')}" placeholder="Npr. Gorivo"></div>
       <div class="field"><label class="field-label">PDV na računu</label>${sel('pr-pdv', PDV_ORDER.map(id => [id, PDV_PRESETS[id].naziv]), r.pdv)}</div>
       <div class="field"><label class="field-label">Kamo ide trošak</label>${sel('pr-kamo', [['rezija', 'Režija'], ['projekt', 'Na projekt'], ['ulaganje', 'Ulaganje'], ['ne', 'Ne ide u projekte']], r.kamo)}</div>
-      <div class="field"><label class="field-label">Vrsta troška</label>${sel('pr-grupa', [['Tekući', 'Tekući'], ['Nepredviđeni', 'Nepredviđeni']], r.grupa)}</div>
+      <div class="field"><label class="field-label">Vrsta troška</label>${sel('pr-grupa', [['Tekući', 'Tekući'], ['Nepredviđeni', 'Nepredviđeni'], ['Kooperanti', 'Kooperanti']], r.grupa)}</div>
       <div class="field"><label class="field-label">Status</label>${sel('pr-status', Object.entries(PRAVILO_STATUS).map(([k, v]) => [k, v.naziv]), r.status)}</div>
       <div class="field" style="grid-column: 1 / -1;"><label class="field-label">Napomena</label><input class="input" id="pr-napomena" value="${escapeHtml(r.napomena || '')}"></div>
       <div class="field" style="grid-column: 1 / -1;"><label style="display: flex; align-items: center; gap: 10px; cursor: pointer;"><input type="checkbox" id="pr-active" ${r.active !== false ? 'checked' : ''} style="width: 18px; height: 18px;"><span>Pravilo je aktivno</span></label></div>
@@ -10011,7 +10061,7 @@ function praviloModal(idx) {
       napomena: m.root.querySelector('#pr-napomena').value.trim(),
       active: m.root.querySelector('#pr-active').checked,
     };
-    novo.vrsta = novo.grupa === 'Tekući' ? 'tekuci' : 'nepredvideni';
+    novo.vrsta = novo.grupa === 'Tekući' ? 'tekuci' : (novo.grupa === 'Kooperanti' ? 'kooperanti' : 'nepredvideni');
     if (idx !== null) state.pdvPravila[idx] = novo; else state.pdvPravila.push(novo);
     if (await saveData()) { m.close(); toast('Pravilo spremljeno', 'success'); renderSettings(); }
     else state.pdvPravila = JSON.parse(snap) || undefined;
@@ -10042,6 +10092,7 @@ const CF6_KAT = [
   { key: 'sto', naziv: 'STO materijal', kratko: 'STO', boja: '#dea20a' },
   { key: 'tekuci', naziv: 'Tekući', kratko: 'Tekući', boja: '#12a08a' },
   { key: 'nepredvideni', naziv: 'Nepredviđeni', kratko: 'Nepredv.', boja: '#a8425a' },
+  { key: 'kooperanti', naziv: 'Kooperanti', kratko: 'Kooper.', boja: '#8f5fd0' },
 ];
 let cf6Split = false;        // je li raspodjela troškova otvorena
 try { cf6Split = localStorage.getItem('sr_cf_split') === '1'; } catch (e) {}
@@ -10225,7 +10276,7 @@ function injectV6Css() {
 /* Traka troškova: jedna boja (zatvoreno) i ista traka podijeljena po kategorijama (otvoreno) */
 function cf6CostTracksHtml(r, scale) {
   const w = (v) => (scale > 0 ? Math.max(0, v) / scale * 100 : 0).toFixed(2);
-  const segs = CF6_KAT.filter(c => cf6Int(r[c.key]) > 0)
+  const segs = cf7KatS().filter(c => cf6Int(r[c.key]) > 0)
     .map(c => `<div class="cf6-seg" style="width: ${w(r[c.key])}%; background: ${c.boja};" title="${escapeHtml(c.naziv)}: ${cf6Eur(r[c.key])}"></div>`).join('');
   const solid = cf6Int(r.troskovi) > 0 ? `<div class="cf6-seg" style="width: ${w(r.troskovi)}%; background: var(--cf6-out);"></div>` : '';
   return `<div class="cf6-track is-solid">${solid}</div><div class="cf6-track is-split">${segs}</div>`;
@@ -10241,8 +10292,8 @@ function cf6MonthsHtml(rows, tot, summary, months) {
   const pill = (r) => r.key === curKey
     ? '<span class="pill gray">u tijeku</span>'
     : (r.izvor && r.izvor !== 'troskovi' ? '<span class="pill amber" title="Plaće za ovaj mjesec još nisu upisane, pa je uzeta procjena">plaće: procjena</span>' : '');
-  const kHead = CF6_KAT.map(c => `<th class="text-right cf6-k"><i class="cf6-sw" style="background: ${c.boja};"></i>${c.kratko}</th>`).join('');
-  const kCells = (r) => CF6_KAT.map(c => `<td class="num text-right cf6-k" title="${cf6Exact(r[c.key])}">${cf6Eur(r[c.key])}</td>`).join('');
+  const kHead = cf7Kat().map(c => `<th class="text-right cf6-k"><i class="cf6-sw" style="background: ${c.boja};"></i>${c.kratko}</th>`).join('');
+  const kCells = (r) => cf7Kat().map(c => `<td class="num text-right cf6-k${cf6Int(r[c.key]) === 0 ? ' cf7-nula' : ''}" title="${cf6Exact(r[c.key])}">${cf6Eur(r[c.key])}</td>`).join('');
 
   const table = `
     <div class="table-scroll cf6-desk">
@@ -10252,7 +10303,7 @@ function cf6MonthsHtml(rows, tot, summary, months) {
           <tr>
             <th rowspan="2">Mjesec</th>
             <th rowspan="2" class="text-right">Prihodi</th>
-            <th colspan="5" class="cf6-grp-h">Troškovi</th>
+            <th colspan="${cf7Kat().length + 1}" class="cf6-grp-h">Troškovi</th>
             <th rowspan="2" class="text-right">Neto</th>
             <th rowspan="2" class="text-right" title="Zbroj neto rezultata od početka godine do kraja tog mjeseca">Stanje</th>
           </tr>
@@ -10280,7 +10331,7 @@ function cf6MonthsHtml(rows, tot, summary, months) {
           <tr>
             <td>Ukupno od početka godine</td>
             <td class="num text-right" title="${cf6Exact(tot.prihodi)}">${cf6Eur(tot.prihodi)}</td>
-            ${open ? CF6_KAT.map(c => `<td class="num text-right cf6-k" title="${cf6Exact(tot[c.key])}">${cf6Eur(tot[c.key])}</td>`).join('') : ''}
+            ${open ? cf7Kat().map(c => `<td class="num text-right cf6-k" title="${cf6Exact(tot[c.key])}">${cf6Eur(tot[c.key])}</td>`).join('') : ''}
             <td class="num text-right${open ? ' cf6-k' : ''}" title="${cf6Exact(tot.troskovi)}">${cf6Eur(tot.troskovi)}</td>
             <td class="num text-right ${cf6Cls(tot.neto)}" colspan="2" title="${cf6Exact(tot.neto)}">${cf6Eur(tot.neto)}</td>
           </tr>
@@ -10306,7 +10357,7 @@ function cf6MonthsHtml(rows, tot, summary, months) {
           <div>${cf6CostTracksHtml(r, maxBar)}</div>
           <span class="v">${cf6Eur(r.troskovi)}</span>
         </div>
-        ${open ? `<div class="cf6-msplit">${CF6_KAT.map(c => `<span><i style="background: ${c.boja};"></i>${c.kratko}<b>${cf6Eur(r[c.key])}</b></span>`).join('')}</div>` : ''}
+        ${(open && cf7Kat().some(c => cf6Int(r[c.key]) !== 0)) ? `<div class="cf6-msplit">${cf7Kat().filter(c => cf6Int(r[c.key]) !== 0).map(c => `<span><i style="background: ${c.boja};"></i>${c.kratko}<b>${cf6Eur(r[c.key])}</b></span>`).join('')}</div>` : ''}
         <div class="cf6-mfoot"><span>Stanje nakon mjeseca</span><b>${cf6Eur(r.stanje)}</b></div>
       </div>`).join('')}
       <div class="cf6-mcard cf6-mtotal">
@@ -10323,13 +10374,15 @@ function cf6MonthsHtml(rows, tot, summary, months) {
     <div class="card-head cf6-head">
       <div>
         <div class="card-title">Mjesečna razrada</div>
-        <div class="card-sub">Klikni mjesec za sve transakcije tog mjeseca</div>
+        <div class="card-sub">Klikni mjesec za razradu: od čega se sastoji iznos</div>
       </div>
       <button type="button" class="cf6-chip" data-cf6-toggle aria-pressed="${open ? 'true' : 'false'}">${open ? 'Sakrij raspodjelu troškova' : 'Prikaži raspodjelu troškova'}${CF6_CHEV}</button>
     </div>
+    ${open ? cf7ChipsHtml() : ''}
     ${table}
     ${cards}
     <div class="cf6-note">
+      ${open ? cf7SkrivenoHtml(tot) : ''}
       ${cashflowPlaceNapomenaHtml(summary, months)}
       <div class="cf6-round">Iznosi su zaokruženi na cijeli euro, pa se zbroj može razlikovati za 1 €.<span class="cf6-desk-i"> Točan iznos vidi se kad mišem staneš na broj.</span></div>
     </div>`;
@@ -10383,7 +10436,7 @@ const cf6PointLabels = {
 
 function renderCashflow() {
   const summary = computeCashflowSummary();
-  const months = allMonths();
+  const months = god7Mjeseci();
   const panel = document.getElementById('panel-cashflow');
   ['cfMonthly', 'cfDonut', 'cfStanje'].forEach(k => { if (charts[k]) { charts[k].destroy(); delete charts[k]; } });
 
@@ -10399,6 +10452,8 @@ function renderCashflow() {
       sto: Number(s.sto) || 0,
       tekuci: Number(s.tekuci) || 0,
       nepredvideni: Number(s.nepredvideni) || 0,
+      kooperanti: Number(s.kooperanti) || 0,
+      skriveno7: cf7SkrivenoZbroj(s),
       izvor: (s.radniciRazrada || {}).izvor,
     };
     run += r.neto;
@@ -10406,18 +10461,19 @@ function renderCashflow() {
     return r;
   });
   const tot = rows.reduce((a, r) => {
-    for (const f of ['prihodi', 'troskovi', 'neto', 'radnici', 'sto', 'tekuci', 'nepredvideni']) a[f] += r[f];
+    for (const f of ['prihodi', 'troskovi', 'neto', 'radnici', 'sto', 'tekuci', 'nepredvideni', 'kooperanti', 'skriveno7']) a[f] += r[f];
     return a;
-  }, { prihodi: 0, troskovi: 0, neto: 0, radnici: 0, sto: 0, tekuci: 0, nepredvideni: 0 });
+  }, { prihodi: 0, troskovi: 0, neto: 0, radnici: 0, sto: 0, tekuci: 0, nepredvideni: 0, kooperanti: 0, skriveno7: 0 });
   const period = cf6Period(months);
   const hasData = rows.some(r => cf6Int(r.prihodi) !== 0 || cf6Int(r.troskovi) !== 0);
 
   const head = `
     <div class="page-head">
       <div class="page-title-block">
-        <div class="page-eyebrow">Od početka godine${period ? ' · ' + period : ''}</div>
+        <div class="page-eyebrow">Od početka godine${period ? ' · ' + period : ' · ' + god7Aktivna()}</div>
         <h1 class="page-title">Cashflow <em>sažetak</em></h1>
       </div>
+      <div class="page-actions">${god7Html()}</div>
     </div>`;
 
   if (!hasData) {
@@ -10425,9 +10481,10 @@ function renderCashflow() {
       <div class="card">
         <div class="empty">
           <div class="empty-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="16"/></svg></div>
-          Još nema upisanih prihoda ni troškova.<br>Kad upišeš prvu uplatu ili trošak u tabu Troškovi, ovdje se pojavi stanje.
+          ${god7Lista().length > 1 ? `Za ${god7Aktivna()}. još nema upisanih prihoda ni troškova.` : 'Još nema upisanih prihoda ni troškova.'}<br>Kad upišeš prvu uplatu ili trošak u tabu Troškovi, ovdje se pojavi stanje.
         </div>
       </div>`;
+    god7Bind(panel, renderCashflow);
     return;
   }
 
@@ -10466,13 +10523,15 @@ function renderCashflow() {
             ${cf6CostTracksHtml(tot, scale)}
             <div class="cf6-split" id="cf6-split" aria-hidden="${cf6Split ? 'false' : 'true'}">
               <div class="cf6-split-in">
-                ${CF6_KAT.map(c => `
+                ${cf7Kat().map(c => `
                 <div class="cf6-split-row">
                   <i class="cf6-key" style="background: ${c.boja};"></i>
                   <span class="nm">${c.naziv}</span>
                   <span class="pc">${cf6Pct(tot[c.key], tot.troskovi)}</span>
                   <span class="am" title="${cf6Exact(tot[c.key])}">${cf6Eur(tot[c.key])}</span>
                 </div>`).join('')}
+                ${cf7SkrivenoHtml(tot)}
+                ${cf7ChipsHtml()}
               </div>
             </div>
           </div>
@@ -10511,7 +10570,7 @@ function renderCashflow() {
             <div class="cf6-donut-mid"><b title="${cf6Exact(tot.troskovi)}">${cf6Eur(tot.troskovi)}</b><span>ukupno troškovi</span></div>
           </div>
           <div class="cf6-dl">
-            ${CF6_KAT.map(c => `
+            ${cf7Kat().map(c => `
             <div class="cf6-dl-row">
               <i class="cf6-key" style="background: ${c.boja};"></i>
               <span class="nm">${c.naziv}</span>
@@ -10526,8 +10585,9 @@ function renderCashflow() {
     </div>`;
 
   const root = panel.querySelector('.cf6');
+  god7Bind(panel, renderCashflow);
   const monthsBox = panel.querySelector('#cf6-months');
-  const goMonth = (el) => { activeMonth = el.dataset.month; setTab('trx'); };
+  const goMonth = (el) => { openMonthDetail(el.dataset.month); };
 
   /* Raspodjela troškova: jedan prekidač za vrh i za mjesečnu razradu */
   const applySplit = () => {
@@ -10539,6 +10599,8 @@ function renderCashflow() {
     monthsBox.innerHTML = cf6MonthsHtml(rows, tot, summary, months);
   };
   root.addEventListener('click', (e) => {
+    const pk7 = e.target.closest('[data-cf7-kat]');
+    if (pk7) { cf7Prebaci(pk7.dataset.cf7Kat, monthsBox.contains(pk7)); return; }
     const tg = e.target.closest('[data-cf6-toggle]');
     if (tg) {
       cf6Split = !cf6Split;
@@ -10563,7 +10625,7 @@ function renderCashflow() {
   const uzi = Math.min(boxW('cf-chart-monthly') || 9999, boxW('cf-chart-stanje') || 9999);
   const kratko = small || (uzi - 56) / Math.max(months.length, 1) < 58;   // puni nazivi samo kad stanu na oba grafa
   const labels = months.map(k => kratko ? cf6MjKratko(k) : monthLabelShort(k));
-  const reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const reduce = cf7BezAnim || !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const fBody = cssVar('--font-body');
   const cLine = cssVar('--line');
   const cInk = cssVar('--ink');
@@ -10670,7 +10732,7 @@ function renderCashflow() {
   });
 
   /* Krug: udio svake kategorije u troškovima (iste boje i redoslijed kao u raspodjeli) */
-  const dk = CF6_KAT.filter(c => cf6Int(tot[c.key]) > 0);
+  const dk = cf7KatS().filter(c => cf6Int(tot[c.key]) > 0);
   const ctx3 = document.getElementById('cf-chart-donut');
   charts.cfDonut = new Chart(ctx3, {
     type: 'doughnut',
@@ -10702,6 +10764,731 @@ function renderCashflow() {
   });
 }
 
+/* ============================================================
+   v7 · KOOPERANTI, GODINA, RAZRADA MJESECA, PRIJEDLOG SATI,
+        SPREMANJE U POZADINI
+   · Kooperanti su zasebna skupina troškova (Cashflow, Troškovi,
+     pravila partnera). Operor Gradnja, DM Bau i Fasade Stanić vode
+     se kao kooperanti; ostali se biraju u polju Grupa.
+   · Godišnji pregledi (Cashflow, Troškovi, STO) idu po godini;
+     prekidač godine pojavi se čim postoje dvije godine.
+   · Klik na mjesec u Cashflowu otvara razradu mjeseca: od čega se
+     sastoji cijeli iznos troškova.
+   · U raspodjeli troškova bira se koje se skupine prikazuju
+     (izbor se pamti u pregledniku: sr_cf_kat7). Ukupni troškovi
+     uvijek uključuju sve skupine.
+   · Evidencija sati: dan bez unosa otvara se s prijedlogom sati
+     (Postavke → Prijedlog sati). Računa se tek nakon spremanja.
+   · Spremanje ide u pozadini: ekran se osvježi odmah, a zapis se
+     šalje na server bez čekanja. Dok ne stigne, čuva se u
+     pregledniku (sr_cekanje7) i šalje ponovno.
+   · Grafovi se crtaju odmah nakon prvog prikaza taba: sadržaj
+     taba vidi se bez čekanja na grafove.
+   Stare funkcije ostaju u kodu (saveDataV6).
+   CSS se ubacuje iz app.js da deploy ostane jedan file.
+   ============================================================ */
+
+/* ---------- Grafovi nakon prvog prikaza ----------
+   Stvaranje grafa najskuplji je dio prikaza taba. Zato se sadržaj taba prikaže odmah, a grafovi se
+   nacrtaju čim ga preglednik prikaže. Ostatak koda i dalje piše „new Chart(...)" i „.destroy()". */
+const ChartPravi7 = (typeof window !== 'undefined') ? window.Chart : undefined;
+const graf7 = { red: [], zakazano: false };
+class Chart {
+  constructor(ctx, cfg) {
+    this.ctx7 = ctx; this.cfg7 = cfg; this.c7 = null; this.mrtav7 = false;
+    graf7.red.push(this);
+    graf7Zakazi();
+  }
+  napravi7() {
+    if (this.mrtav7 || this.c7 || typeof ChartPravi7 !== 'function') return;
+    if (!this.ctx7 || this.ctx7.isConnected === false) return;
+    try { this.c7 = new ChartPravi7(this.ctx7, this.cfg7); } catch (e) { console.error('Graf nije nacrtan:', e); }
+  }
+  destroy() {
+    this.mrtav7 = true;
+    if (this.c7) { try { this.c7.destroy(); } catch (e) {} this.c7 = null; }
+  }
+}
+function graf7Zakazi() {
+  if (graf7.zakazano) return;
+  graf7.zakazano = true;
+  const crtaj = () => {
+    graf7.zakazano = false;
+    const red = graf7.red;
+    graf7.red = [];
+    for (const g of red) g.napravi7();
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(crtaj, 0));
+  else setTimeout(crtaj, 0);
+}
+
+/* ---------- Godina za godišnje preglede ---------- */
+let god7 = null;
+function god7Lista() {
+  const set = new Set(allMonths().map(k => k.slice(0, 4)));
+  const d = new Date();
+  set.add(String(d.getFullYear()));
+  if (d.getMonth() >= 10) set.add(String(d.getFullYear() + 1));       // od studenoga je otvorena i sljedeća godina
+  return [...set].sort();
+}
+function god7Aktivna() {
+  const l = god7Lista();
+  if (!god7 || !l.includes(god7)) {
+    const y = String(new Date().getFullYear());
+    god7 = l.includes(y) ? y : l[l.length - 1];
+  }
+  return god7;
+}
+const god7Mjeseci = (g) => { const y = g || god7Aktivna(); return allMonths().filter(k => k.slice(0, 4) === y); };
+function god7Html() {
+  const l = god7Lista(), a = god7Aktivna();
+  if (l.length < 2) return '';
+  return `<div class="cf7-godina" role="group" aria-label="Godina">${l.map(g => `<button type="button" data-god7="${g}" class="${g === a ? 'on' : ''}" aria-pressed="${g === a ? 'true' : 'false'}">${g}</button>`).join('')}</div>`;
+}
+function god7Bind(panel, rerender) {
+  panel.querySelectorAll('[data-god7]').forEach(b => b.addEventListener('click', () => {
+    if (b.dataset.god7 === god7) return;
+    god7 = b.dataset.god7;
+    rerender();
+  }));
+}
+/* Natpisi s godinom u zaglavlju, podnožju i naslovu kartice preglednika (index.html se ne dira) */
+function god7Natpisi() {
+  const y = String(new Date().getFullYear());
+  try {
+    document.title = document.title.replace(/20\d\d/, y);
+    const bs = document.querySelector('.brand-sub');
+    if (bs) bs.textContent = bs.textContent.replace(/20\d\d/, y);
+    const ft = document.querySelector('.foot');
+    if (ft) ft.childNodes.forEach(n => { if (n.nodeType === 3) n.nodeValue = n.nodeValue.replace(/Cashflow 20\d\d/, 'Cashflow ' + y); });
+  } catch (e) {}
+}
+/* Godišnji pregled bez ijednog mjeseca u odabranoj godini */
+function trx7GodinaPrazna() {
+  const g = god7Aktivna();
+  const panel = document.getElementById('panel-trx');
+  panel.innerHTML = `
+    <div class="page-head">
+      <div class="page-title-block">
+        <div class="page-eyebrow">Od početka godine · ${g}</div>
+        <h1 class="page-title">Troškovi <em>· godišnji</em></h1>
+      </div>
+      <div class="page-actions">
+        ${god7Html()}
+        <div class="toggle">
+          <button data-view="month">Mjesec</button>
+          <button class="active" data-view="year">Godišnji</button>
+        </div>
+      </div>
+    </div>
+    <div class="card"><div class="empty">Za ${g}. još nema upisanih transakcija.</div></div>`;
+  panel.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => { trxView = b.dataset.view; renderTrx(); }));
+  god7Bind(panel, renderTrx);
+}
+function sto7GodinaPrazna() {
+  const g = god7Aktivna();
+  const panel = document.getElementById('panel-sto');
+  panel.innerHTML = `
+    ${buildStoStanjeHtml()}
+    <div class="sto-section-head">
+      <div>
+        <div class="eyebrow">Godišnji pregled</div>
+        <div class="section-title">Materijal <em>· ${g}</em></div>
+      </div>
+      <div class="page-actions">
+        ${god7Html()}
+        <div class="toggle">
+          <button data-view="month">Mjesec</button>
+          <button class="active" data-view="year">Godišnji</button>
+        </div>
+      </div>
+    </div>
+    <div class="card"><div class="empty">Za ${g}. još nema upisanih STO računa.</div></div>`;
+  panel.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => { stoView = b.dataset.view; renderSto(); }));
+  bindStoStanje(panel);
+  god7Bind(panel, renderSto);
+}
+
+/* ---------- Pravilo partnera: isti naziv ne traži se dvaput ----------
+   Traženje pravila po nazivu partnera radi se za svaku transakciju pri svakom izračunu projekata.
+   Rezultat se pamti dok se podaci ne promijene (svako spremanje i svaka zamjena popisa pravila briše pamćenje). */
+const pr7 = { ref: null, rev: -1, map: new Map() };
+function praviloZaNaziv(name) {
+  const lista = pdvPravila();
+  if (pr7.ref !== lista || pr7.rev !== sp7.rev) { pr7.ref = lista; pr7.rev = sp7.rev; pr7.map = new Map(); }
+  const k = String(name ?? '');
+  if (pr7.map.has(k)) return pr7.map.get(k);
+  const r = praviloZaNazivV6(name);
+  pr7.map.set(k, r);
+  return r;
+}
+
+/* ---------- Kooperanti ---------- */
+const KOOP_SEED7 = ['operor', 'dm bau', 'fasade stanic'];
+function jeKooperant7(partner) {
+  const n = srNorm(partner);
+  if (!n) return false;
+  if (KOOP_SEED7.some(tok => srMatchToken(n, tok))) return true;
+  const r = praviloZaNaziv(partner);
+  return !!(r && r.grupa === 'Kooperanti');
+}
+/* Postojeći unosi kooperanata prelaze u skupinu Kooperanti. Prijašnja grupa ostaje zapisana (grupaPrije7),
+   a oznaka koop7 znači da je unos već obrađen, pa se ručna promjena grupe kasnije ne dira.
+   Kao i ostale dopune pri učitavanju: na server ide tek s prvom admin izmjenom. */
+function koopMigracija7() {
+  let n = 0;
+  for (const k of Object.keys((state && state.trx) || {})) {
+    for (const t of (state.trx[k] || [])) {
+      if (!t || t.koop7 || t.type !== 'Trošak') continue;
+      if (t.group !== 'Nepredviđeni' && t.group !== 'Tekući') continue;
+      if (trxJePlaca(t) || !jeKooperant7(t.partner)) continue;
+      t.grupaPrije7 = t.group;
+      t.group = 'Kooperanti';
+      t.koop7 = 1;
+      n++;
+    }
+  }
+  return n;
+}
+
+/* ---------- Raspodjela troškova: koje se skupine prikazuju ---------- */
+const CF7_SKR = { key: 'skriveno7', naziv: 'Nije prikazano', kratko: 'Ostalo', boja: '#bdb8ac' };
+let cf7Skriveno = new Set();
+let cf7BezAnim = false;
+try {
+  const raw = JSON.parse(localStorage.getItem('sr_cf_kat7') || '[]');
+  if (Array.isArray(raw)) cf7Skriveno = new Set(raw.filter(k => typeof k === 'string'));
+} catch (e) {}
+const cf7Kat = () => { const v = CF6_KAT.filter(c => !cf7Skriveno.has(c.key)); return v.length ? v : CF6_KAT; };
+const cf7KatS = () => { const v = cf7Kat(); return v.length < CF6_KAT.length ? [...v, CF7_SKR] : v; };
+const cf7SkrivenoZbroj = (s) => CF6_KAT.filter(c => !cf7Kat().includes(c)).reduce((a, c) => a + (Number(s && s[c.key]) || 0), 0);
+function cf7ChipsHtml() {
+  const vid = cf7Kat();
+  return `<div class="cf7-pick" role="group" aria-label="Skupine u raspodjeli troškova"><span class="cf7-pick-l">Prikaži</span>${CF6_KAT.map(c => {
+    const on = vid.includes(c);
+    return `<button type="button" class="cf7-pk${on ? ' on' : ''}" data-cf7-kat="${c.key}" aria-pressed="${on ? 'true' : 'false'}" title="${on ? 'Sakrij' : 'Prikaži'}: ${escapeHtml(c.naziv)}"><i style="--b: ${c.boja};"></i>${escapeHtml(c.naziv)}</button>`;
+  }).join('')}</div>`;
+}
+function cf7SkrivenoHtml(tot) {
+  const skr = CF6_KAT.filter(c => !cf7Kat().includes(c));
+  if (!skr.length) return '';
+  return `<div class="cf7-skr"><i></i><span>Nije prikazano: ${skr.map(c => `${escapeHtml(c.naziv)} ${cf6Eur(tot[c.key])}`).join(', ')}. Ukupni troškovi uključuju sve skupine.</span></div>`;
+}
+function cf7Prebaci(key, uMjesecima) {
+  const vid = cf7Kat().map(c => c.key);
+  if (vid.includes(key)) {
+    if (vid.length <= 1) { toast('Barem jedna skupina ostaje prikazana'); return; }
+    cf7Skriveno.add(key);
+  } else cf7Skriveno.delete(key);
+  try { localStorage.setItem('sr_cf_kat7', JSON.stringify([...cf7Skriveno])); } catch (e) {}
+  cf7BezAnim = true;
+  try { renderCashflow(); } finally { cf7BezAnim = false; }
+  const sel = `${uMjesecima ? '#cf6-months ' : '.cf6-hero '}[data-cf7-kat="${key}"]`;
+  const b = document.querySelector('#panel-cashflow ' + sel);
+  if (b) b.focus({ preventScroll: true });
+}
+
+/* ---------- Razrada mjeseca: od čega se sastoji iznos ---------- */
+const md7Zatvoreno = new Set();
+function md7Mnozina(n, a, b, c) {
+  const d = n % 10, s = n % 100;
+  if (d === 1 && s !== 11) return a;
+  if (d >= 2 && d <= 4 && !(s >= 12 && s <= 14)) return b;
+  return c;
+}
+function openMonthDetail(key) {
+  const sum = computeCashflowSummary()[key] || {};
+  const pl = sum.radniciRazrada || placeZaMjesec(key);
+  const trx = (state.trx[key] || []);
+  const byDate = (a, b) => String(a.date || '').localeCompare(String(b.date || ''));
+  const grp = (g) => trx.filter(t => t.group === g && !trxJePlaca(t)).slice().sort(byDate);
+  const sto = (state.sto[key] || []).slice().sort(byDate);
+  const nx = addCalendarMonths(key, 1);
+  const placeTrx = (state.trx[nx] || []).filter(t => trxJePlaca(t) && t.group !== 'Isključi').slice().sort(byDate);
+  const placeOvdje = trx.filter(t => trxJePlaca(t) && t.group !== 'Isključi');
+  const prihodi = trx.filter(t => t.group === 'Prihodi').slice().sort(byDate);
+  const mj = monthLabelShort(key), mjLo = mj.toLowerCase();
+  const d2 = (iso) => iso ? isoToEU(iso).slice(0, 5) : '';
+  const row = (datum, opis, sub, iznos) => `<div class="md7-row"><span class="md7-date">${datum || ''}</span><span class="md7-opis">${opis}${sub ? `<span class="md7-sub">${sub}</span>` : ''}</span><span class="md7-amt">${eur(Number(iznos) || 0)}</span></div>`;
+  const placeIzvor = pl.izvor === 'troskovi'
+    ? (placeTrx.length ? `isplaćeno ${placeTrx.map(t => d2(t.date)).filter((v, i, a) => a.indexOf(v) === i).join(' i ')}, upisano u Troškovima za ${monthLabelShort(nx).toLowerCase()}` : 'upisano u Troškovima')
+    : (pl.izvor === 'prognoza' ? 'još nisu upisane u Troškove: iznos iz Prognoze' : 'još nisu upisane u Troškove: iznos iz Postavki');
+  const sek = [
+    { k: 'radnici', n: 'Radnici', iznos: Number(sum.radnici) || 0, opis: '2 stavke', rows: [
+      row('', `Plaće i davanja za ${mjLo}`, placeIzvor, pl.place),
+      row('', `Evidencija sati za ${mjLo}`, 'za isplatu i stan, prema upisanim satima', pl.evid)] },
+    { k: 'sto', n: 'STO materijal', iznos: Number(sum.sto) || 0, opis: `${sto.length} ${md7Mnozina(sto.length, 'račun', 'računa', 'računa')}`,
+      rows: sto.map(t => row(d2(t.date), escapeHtml(t.project || 'Bez projekta'), escapeHtml(t.note || ''), t.amount)) },
+    { k: 'tekuci', n: 'Tekući', g: 'Tekući' },
+    { k: 'nepredvideni', n: 'Nepredviđeni', g: 'Nepredviđeni' },
+    { k: 'kooperanti', n: 'Kooperanti', g: 'Kooperanti' },
+  ].map(x => {
+    if (!x.g) return x;
+    const l = grp(x.g);
+    return Object.assign(x, {
+      iznos: Number(sum[x.k]) || 0,
+      opis: `${l.length} ${md7Mnozina(l.length, 'stavka', 'stavke', 'stavki')}`,
+      rows: l.map(t => row(d2(t.date), escapeHtml(t.partner || ''), escapeHtml([t.category, t.dest === 'projekt' ? t.proj : ''].filter(Boolean).join(' · ')), t.amount)),
+    });
+  }).filter(x => Math.abs(x.iznos) >= 0.005 || (x.g ? x.rows.length : false) || x.k === 'radnici');
+  const uk = Number(sum.troskoviUkupno) || 0, pr = Number(sum.prihodi) || 0;
+  const boja = (k) => (CF6_KAT.find(c => c.key === k) || {}).boja || '#999';
+  const curKey = todayISO().slice(0, 7);
+  const html = `
+    <div class="md7">
+      <button type="button" class="md7-x" data-md7="close" aria-label="Zatvori" title="Zatvori"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button>
+      <div class="modal-title md7-title">${monthLabel(key)} · <em style="color: var(--muted); font-style: italic; font-weight: 400;">od čega se sastoji iznos</em></div>
+      ${key === curKey ? '<div class="md7-tijek">Mjesec je u tijeku: iznosi se mijenjaju kako se upisuju sati, računi i uplate.</div>' : ''}
+      <div class="md7-top">
+        <div><span class="md7-k">Prihodi</span><span class="md7-v" title="${eur(pr)}">${cf6Eur(pr)}</span></div>
+        <div><span class="md7-k">Troškovi</span><span class="md7-v" title="${eur(uk)}">${cf6Eur(uk)}</span></div>
+        <div><span class="md7-k">Neto</span><span class="md7-v ${cf6Cls(pr - uk)}" title="${cf6Exact(pr - uk)}">${cf6Signed(pr - uk)}</span></div>
+      </div>
+      <div class="md7-bar" aria-hidden="true">${sek.filter(x => x.iznos > 0).map(x => `<i style="width: ${(x.iznos / (uk || 1) * 100).toFixed(2)}%; background: ${boja(x.k)};" title="${x.n}: ${eur(x.iznos)}"></i>`).join('')}</div>
+      ${sek.map(x => `
+      <section class="md7-sek${md7Zatvoreno.has(x.k) ? ' zatv' : ''}" data-md7-sek="${x.k}">
+        <button type="button" class="md7-h" aria-expanded="${md7Zatvoreno.has(x.k) ? 'false' : 'true'}"><span class="md7-name"><i class="md7-key" style="background: ${boja(x.k)};"></i>${x.n}<span class="md7-cnt">${x.opis}</span></span><span class="md7-tot">${eur(x.iznos)}${CF6_CHEV}</span></button>
+        <div class="md7-rows">${x.rows.join('') || '<div class="md7-row md7-none">Nema stavki</div>'}</div>
+      </section>`).join('')}
+      <div class="md7-uk"><span>Troškovi ukupno · ${mj}</span><span>${eur(uk)}</span></div>
+      ${placeOvdje.length ? `<div class="md7-note">Plaće isplaćene u ovom mjesecu (${eur(placeOvdje.reduce((a, t) => a + (Number(t.amount) || 0), 0))}) odnose se na ${monthLabelShort(addCalendarMonths(key, -1)).toLowerCase()} i broje se tamo.</div>` : ''}
+      ${prihodi.length ? `
+      <section class="md7-sek md7-prih${md7Zatvoreno.has('prihodi') ? ' zatv' : ''}" data-md7-sek="prihodi">
+        <button type="button" class="md7-h" aria-expanded="${md7Zatvoreno.has('prihodi') ? 'false' : 'true'}"><span class="md7-name"><i class="md7-key" style="background: ${CF6_IN};"></i>Prihodi<span class="md7-cnt">${prihodi.length} ${md7Mnozina(prihodi.length, 'uplata', 'uplate', 'uplata')}</span></span><span class="md7-tot">${eur(pr)}${CF6_CHEV}</span></button>
+        <div class="md7-rows">${prihodi.map(t => row(d2(t.date), escapeHtml(t.partner || ''), escapeHtml(t.proj && t.proj !== '__ne__' ? t.proj : ''), t.amount)).join('')}</div>
+      </section>` : ''}
+      <div class="modal-actions md7-actions">
+        <div class="md7-links">
+          <span class="md7-otvori">Otvori</span>
+          <button type="button" class="btn" data-md7="trx">Troškovi</button>
+          <button type="button" class="btn" data-md7="sto">STO računi</button>
+          <button type="button" class="btn" data-md7="hours">Evidencija sati</button>
+        </div>
+        <button type="button" class="btn btn-primary" data-md7="close">Zatvori</button>
+      </div>
+    </div>`;
+  const m = modal(html, { wide: true });
+  m.root.addEventListener('click', (e) => {
+    const h = e.target.closest('.md7-h');
+    if (h) {
+      const s = h.closest('[data-md7-sek]');
+      const zatv = s.classList.toggle('zatv');
+      h.setAttribute('aria-expanded', zatv ? 'false' : 'true');
+      if (zatv) md7Zatvoreno.add(s.dataset.md7Sek); else md7Zatvoreno.delete(s.dataset.md7Sek);
+      return;
+    }
+    const b = e.target.closest('[data-md7]');
+    if (!b) return;
+    const a = b.dataset.md7;
+    m.close();
+    if (a !== 'close') {
+      activeMonth = key;
+      ensureMonth(key);
+      if (a === 'trx') trxView = 'month';
+      if (a === 'sto') stoView = 'month';
+      setTab(a);
+    }
+  });
+}
+
+/* Troškovi (mjesec): kako se popis slaže s Cashflowom */
+function trx7NapomenaHtml(key) {
+  const s = computeCashflowSummary()[key];
+  if (!s) return '';
+  const uk = Number(s.troskoviUkupno) || 0;
+  if (!(uk > 0) && !(Number(s.prihodi) > 0)) return '';
+  const dijelovi = CF6_KAT.filter(c => cf6Int(s[c.key]) !== 0).map(c => `<span class="tn7-d"><i style="background: ${c.boja};"></i>${escapeHtml(c.naziv)} <b>${cf6Eur(s[c.key])}</b></span>`).join('');
+  const place = Number(s.placeUTroskovima) || 0;
+  const prev = monthLabelShort(addCalendarMonths(key, -1)).toLowerCase();
+  return `
+    <div class="tn7">
+      <div class="tn7-t">
+        <div class="tn7-h">Cashflow za ${monthLabelShort(key).toLowerCase()}: troškovi <strong title="${cf6Exact(uk)}">${cf6Eur(uk)}</strong></div>
+        <div class="tn7-l">${dijelovi}</div>
+        <div class="tn7-s">Na ovom su popisu transakcije s računa. STO računi su u tabu STO troškovi, a radnici u Evidenciji sati.${place > 0 ? ` Plaće isplaćene u ovom mjesecu (${eur(place)}) su plaće za ${prev} i u Cashflowu se broje u taj mjesec.` : ''}</div>
+      </div>
+      <button type="button" class="btn btn-sm" id="trx7-razrada">Razrada mjeseca</button>
+    </div>`;
+}
+/* Graf „Po grupi": nazivi grupa na osi, iznosi u tisućama */
+function trx7GrpOpts() {
+  const o = chartOpts({ legend: false, money: true });
+  o.indexAxis = 'y';
+  o.scales = {
+    x: { beginAtZero: true, border: { display: false }, grid: { color: cssVar('--line') }, ticks: { font: { family: cssVar('--font-body'), size: 11 }, color: cssVar('--muted'), maxRotation: 0, maxTicksLimit: 6, callback: (v) => cf6Tick(v) } },
+    y: { border: { color: cssVar('--line') }, grid: { display: false }, ticks: { font: { family: cssVar('--font-body'), size: 12 }, color: cssVar('--ink-2') } },
+  };
+  return o;
+}
+/* Oznaka uz plaću na popisu troškova: za koji je mjesec rada */
+function trx7PlacaChip(t) {
+  if (!trxJePlaca(t) || !t.date) return '';
+  const k = addCalendarMonths(String(t.date).slice(0, 7), -1);
+  return `<span class="pill gray" title="Plaće se u Cashflowu broje u mjesec rada, ne u mjesec isplate">plaća za ${monthLabelShort(k).toLowerCase()} ${k.slice(0, 4)}</span>`;
+}
+
+/* ---------- Evidencija sati: prijedlog sati po radniku ---------- */
+const HP7_DANI = [[1, 'Pon'], [2, 'Uto'], [3, 'Sri'], [4, 'Čet'], [5, 'Pet'], [6, 'Sub']];
+const HP7_SEED = {
+  hasan: { 1: 10, 2: 10, 3: 10, 4: 10, 5: 10, 6: 7 },
+  leke: { 1: 10, 2: 10, 3: 10, 4: 10, 5: 10, 6: 7 },
+  senad: { 1: 10, 2: 10, 3: 10, 4: 10, 5: 10, 6: 7 },
+  amer: { 1: 10, 2: 10, 3: 10, 4: 10, 5: 10, 6: 7 },
+  matito: { 1: 8, 2: 8, 3: 10, 4: 8, 5: 8 },
+};
+/* Prijedlog radnika: ono što je spremljeno u Postavkama, inače početne vrijednosti */
+function hp7Prijedlog(w) {
+  if (!w) return null;
+  if (w.prijedlog && typeof w.prijedlog === 'object') return w.prijedlog;
+  return HP7_SEED[srNorm(w.name)] || null;
+}
+function uskrs7(y) {
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const mo = Math.floor((h + l - 7 * m + 114) / 31), da = ((h + l - 7 * m + 114) % 31) + 1;
+  return new Date(y, mo - 1, da, 12);
+}
+function jeBlagdan7(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  if (['01-01', '01-06', '05-01', '05-30', '06-22', '08-05', '08-15', '11-01', '11-18', '12-25', '12-26'].includes(iso.slice(5))) return true;
+  const u = uskrs7(y);
+  const plus = (n) => { const x = new Date(u); x.setDate(x.getDate() + n); return x.getMonth() + 1 === m && x.getDate() === d; };
+  return plus(1) || plus(60);                                          // Uskrsni ponedjeljak, Tijelovo
+}
+function prijedlogSati7(w, iso) {
+  const p = hp7Prijedlog(w);
+  if (!p || !workerActiveOn(w, iso) || iso > localTodayISO()) return 0;
+  const dow = new Date(iso + 'T12:00:00').getDay();
+  if (dow === 0 || jeBlagdan7(iso)) return 0;
+  const v = Number(p[dow]) || 0;
+  return v > 0 ? v : 0;
+}
+function zadnjiProjekt7(name, iso) {
+  const keys = Object.keys(state.hours || {}).filter(k => k <= iso.slice(0, 7)).sort().reverse().slice(0, 2);
+  for (const k of keys) {
+    const days = ((state.hours[k] || {}).days || []).filter(d => d.date < iso).slice().sort((a, b) => b.date.localeCompare(a.date));
+    for (const d of days) { const e = (d.workers || {})[name]; if (e && (e.hours || 0) > 0 && e.project) return e.project; }
+  }
+  return '';
+}
+function hp7PostavkeHtml() {
+  const rows = settingsWorkersSplit().aktivni;
+  if (!rows.length) return '';
+  const fmt = (v) => { const n = Number(v) || 0; return n > 0 ? String(n).replace('.', ',') : ''; };
+  return `
+    <div class="card" style="margin-bottom: 24px;" id="hp7-card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">Prijedlog sati</div>
+          <div class="card-sub">Sati koji se ponude kad u Evidenciji sati otvoriš dan bez unosa. Računaju se tek kad dan spremiš. Prazno polje znači da za taj dan nema prijedloga. Nedjeljom i blagdanom prijedloga nema, a marenda se predlaže radnicima koji je imaju.</div>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="table hp7-table">
+          <thead><tr><th>Radnik</th>${HP7_DANI.map(([, n]) => `<th class="text-right">${n}</th>`).join('')}</tr></thead>
+          <tbody>
+            ${rows.map(({ w, i }) => {
+              const p = hp7Prijedlog(w) || {};
+              return `<tr><td><strong>${escapeHtml(w.name)}</strong></td>${HP7_DANI.map(([d, n]) => `<td class="text-right">${isAdmin
+                ? `<input class="input num hp7-in" type="text" inputmode="decimal" maxlength="4" placeholder="–" value="${fmt(p[d])}" data-hp7="${i}" data-d="${d}" aria-label="${escapeHtml(w.name)} · ${n}">`
+                : `<span class="num">${fmt(p[d]) ? fmt(p[d]) + ' h' : '<span style="color: var(--muted-2);">–</span>'}</span>`}</td>`).join('')}</tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+      ${isAdmin ? '<div style="margin-top: 16px;"><button class="btn btn-primary" id="hp7-save">Spremi prijedlog sati</button></div>' : ''}
+    </div>`;
+}
+function hp7BindPostavke(panel) {
+  if (!isAdmin) return;
+  panel.querySelector('#hp7-save')?.addEventListener('click', async () => {
+    const novi = {};
+    let greska = null;
+    panel.querySelectorAll('input[data-hp7]').forEach(inp => {
+      const i = parseInt(inp.dataset.hp7, 10), d = parseInt(inp.dataset.d, 10);
+      const txt = inp.value.trim().replace(',', '.');
+      const v = txt === '' ? 0 : Number(txt);
+      if (!isFinite(v) || v < 0 || v > 24) { greska = greska || inp; return; }
+      (novi[i] = novi[i] || {});
+      if (v > 0) novi[i][d] = Math.round(v * 2) / 2;
+    });
+    if (greska) { greska.classList.add('invalid'); greska.focus(); toast('Sati moraju biti broj od 0 do 24', 'error'); return; }
+    for (const [i, p] of Object.entries(novi)) { if (state.settings.workers[i]) state.settings.workers[i].prijedlog = p; }
+    if (await saveData()) { renderSettings(); toast('Prijedlog sati spremljen', 'success'); }
+  });
+}
+
+/* ---------- Spremanje u pozadini ---------- */
+const SP7_KEY = 'sr_cekanje7';
+const sp7 = { body: null, busy: false, fails: 0, timer: null, pin: false, pitaj: null, rev: 0 };
+function sp7Zapamti(body) {
+  try { localStorage.setItem(SP7_KEY, body); localStorage.setItem(SP7_KEY + '_at', String(Date.now())); } catch (e) {}
+}
+function sp7Zaboravi() {
+  try { localStorage.removeItem(SP7_KEY); localStorage.removeItem(SP7_KEY + '_at'); } catch (e) {}
+}
+async function saveData() {
+  sp7.rev++;                                                            // podaci su se promijenili: zapamćena pravila partnera više ne vrijede
+  if (!API.pin) { toast('Nije unesen admin PIN', 'error'); return false; }
+  let body;
+  try {
+    if (!state.forecast) state.forecast = [];
+    if (!state.raspored) state.raspored = [];
+    if (!state.obracun || typeof state.obracun !== 'object' || Array.isArray(state.obracun)) state.obracun = {};
+    ensureStoStanje();
+    pruneEmptyMonths();
+    body = JSON.stringify(state);
+  } catch (e) {
+    toast(e.message || 'Spremanje nije uspjelo', 'error');
+    return false;
+  }
+  sp7.body = body;
+  sp7Zapamti(body);
+  sp7Pump();
+  return true;
+}
+function sp7Pump() {
+  if (sp7.busy || sp7.body === null) return;
+  if (!API.pin) { sp7.pin = true; sp7Traka(); return; }
+  clearTimeout(sp7.timer); sp7.timer = null;
+  const body = sp7.body;
+  sp7.body = null;
+  sp7.busy = true;
+  setConnDot('syncing');
+  sp7Traka();
+  fetch('/api/save', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Admin-Pin': API.pin }, body })
+    .then(r => {
+      if (r.status === 401) { const e = new Error('Pogrešan PIN'); e.pin = true; throw e; }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    })
+    .then(() => {
+      sp7.busy = false; sp7.fails = 0; sp7.pin = false;
+      try { localStorage.setItem('sr_data_backup', body); } catch (e) {}
+      if (sp7.body !== null) { sp7Pump(); return; }
+      sp7Zaboravi();
+      setConnDot('online');
+      sp7Traka();
+      toast('Spremljeno', 'success', 1500);
+    })
+    .catch(e => {
+      sp7.busy = false;
+      if (sp7.body === null) sp7.body = body;                           // nije stiglo: i dalje čeka (novija izmjena ima prednost)
+      if (e && e.pin) {
+        sp7.pin = true;
+        API.pin = null;
+        try { localStorage.removeItem('sr_pin'); } catch (err) {}
+        isAdmin = false;
+        document.body.classList.remove('admin-mode');
+        updateAdminButton();
+        setConnDot('online');
+        sp7Traka();
+        return;
+      }
+      sp7.fails++;
+      setConnDot('offline');
+      sp7.timer = setTimeout(sp7Pump, [3, 6, 12, 25, 45][Math.min(sp7.fails - 1, 4)] * 1000);
+      sp7Traka();
+    });
+}
+/* Traka na dnu ekrana dok izmjene nisu na serveru */
+function sp7Traka() {
+  let el = document.getElementById('sp7-traka');
+  const treba = sp7.pin || (sp7.fails > 0 && (sp7.body !== null || sp7.busy));
+  if (!treba) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'sp7-traka';
+    el.setAttribute('role', 'status');
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.sp7 === 'pin') showPinModal();
+      else { clearTimeout(sp7.timer); sp7.timer = null; sp7Pump(); }
+    });
+    document.body.appendChild(el);
+  }
+  const offline = (typeof navigator !== 'undefined' && navigator.onLine === false);
+  el.innerHTML = sp7.pin
+    ? '<span><strong>Izmjene nisu spremljene na server.</strong> PIN više ne vrijedi. Sačuvane su na ovom uređaju; prijavi se ponovno i poslat će se same.</span><button type="button" data-sp7="pin">Prijava</button>'
+    : `<span><strong>Izmjene još nisu na serveru.</strong> ${offline ? 'Nema internetske veze.' : 'Spremanje nije uspjelo.'} Sačuvane su na ovom uređaju i šalju se ponovno${sp7.busy ? '…' : '.'}</span><button type="button" data-sp7="opet"${sp7.busy ? ' disabled' : ''}>Pokušaj sada</button>`;
+}
+/* Nakon prijave PIN-om: pošalji što čeka ili pitaj za izmjene koje su ostale od prije */
+function sp7PoslijePrijave() {
+  if (sp7.pin) { sp7.pin = false; sp7Traka(); }
+  if (sp7.body !== null) { sp7Pump(); return; }
+  sp7Pitaj();
+}
+/* Pri učitavanju: jesu li od prošli put ostale izmjene koje nisu stigle na server */
+function sp7Ucitano() {
+  sp7.pitaj = null;
+  let body = null, at = 0;
+  try { body = localStorage.getItem(SP7_KEY); at = Number(localStorage.getItem(SP7_KEY + '_at')) || 0; } catch (e) {}
+  if (!body) return;
+  try {
+    const bez = (o) => { const x = Object.assign({}, o); delete x._lastSavedAt; return JSON.stringify(x); };
+    const lok = JSON.parse(body);
+    if (!lok || !lok.settings) { sp7Zaboravi(); return; }
+    if (bez(lok) === bez(state)) { sp7Zaboravi(); return; }                // server već ima iste podatke
+    sp7.pitaj = { body, at, server: state._lastSavedAt || '' };
+  } catch (e) { sp7Zaboravi(); }
+}
+function sp7Pitaj() {
+  const c = sp7.pitaj;
+  if (!c || !isAdmin) return;
+  const dt = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()} u ${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const srv = c.server ? Date.parse(c.server) : 0;
+  const novije = srv && c.at && srv > c.at + 5000;
+  const m = modal(`
+    <div class="modal-title">Izmjene koje nisu stigle na server</div>
+    <div class="modal-sub" style="margin-bottom: 14px;">Na ovom uređaju ostale su izmjene${c.at ? ' od ' + dt(c.at) : ''} koje nisu spremljene na server: veza se prekinula ili je aplikacija zatvorena prije kraja spremanja.</div>
+    ${novije ? `<div class="v4-effect warn"><div class="t">Na serveru je novija verzija</div><div>Spremljena je ${dt(srv)}, vjerojatno s drugog uređaja. Ako pošalješ izmjene s ovog uređaja, zamijenit ćeš je.</div></div>` : ''}
+    <div class="modal-actions">
+      <button type="button" class="btn" data-act="odbaci">Odbaci izmjene</button>
+      <button type="button" class="btn btn-primary" data-act="posalji">Pošalji sada</button>
+    </div>`, { sticky: true });
+  m.root.addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-act]');
+    if (!b) return;
+    if (b.dataset.act === 'odbaci') {
+      if (!confirm('Odbaciti izmjene koje nisu spremljene? Ostaju podaci sa servera.')) return;
+      sp7.pitaj = null; sp7Zaboravi(); m.close();
+      return;
+    }
+    try { state = JSON.parse(c.body); } catch (err) { toast('Izmjene se ne mogu pročitati', 'error'); return; }
+    sp7.pitaj = null;
+    m.close();
+    if (await saveData()) rerenderActive();
+  });
+}
+function sp7Init() {
+  window.addEventListener('beforeunload', (e) => {
+    if (sp7.busy || sp7.body !== null) { e.preventDefault(); e.returnValue = ''; }
+  });
+  window.addEventListener('online', () => { if (sp7.body !== null && !sp7.busy) { clearTimeout(sp7.timer); sp7.timer = null; sp7Pump(); } });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && sp7.body !== null && !sp7.busy && !sp7.pin) { clearTimeout(sp7.timer); sp7.timer = null; sp7Pump(); }
+  });
+}
+
+function injectV7Css() {
+  if (document.getElementById('sr-v7-css')) return;
+  const st = document.createElement('style');
+  st.id = 'sr-v7-css';
+  st.textContent = `
+    /* godina */
+    .cf7-godina { display: inline-flex; padding: 3px; gap: 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); }
+    .cf7-godina button { font-size: 13px; font-weight: 500; color: var(--muted); padding: 7px 14px; border-radius: 999px; cursor: pointer; font-variant-numeric: tabular-nums; transition: color .15s, background .15s; }
+    .cf7-godina button:hover { color: var(--ink); }
+    .cf7-godina button.on { background: var(--ink); color: #fff; }
+    .cf7-godina button:focus-visible, .cf7-pk:focus-visible, .md7-h:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+    /* izbor skupina u raspodjeli */
+    #panel-cashflow .cf7-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    #panel-cashflow .cf7-pick-l { font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin-right: 4px; }
+    #panel-cashflow .cf7-pk { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px 6px 9px; border: 1px solid var(--line); border-radius: 999px; font-size: 12.5px; font-weight: 500; color: var(--muted); background: transparent; cursor: pointer; white-space: nowrap; transition: color .15s, border-color .15s, background .15s; }
+    #panel-cashflow .cf7-pk i { width: 9px; height: 9px; border-radius: 3px; box-shadow: inset 0 0 0 1.5px var(--b); flex-shrink: 0; }
+    #panel-cashflow .cf7-pk.on { color: var(--ink); border-color: var(--line-strong); background: var(--surface); }
+    #panel-cashflow .cf7-pk.on i { background: var(--b); }
+    #panel-cashflow .cf7-pk:hover { border-color: var(--muted-2); color: var(--ink); }
+    #panel-cashflow .cf6-split-in > .cf7-pick { padding: 14px 0 2px; border-top: 1px solid var(--line); }
+    #panel-cashflow #cf6-months .cf7-pick { margin: 0 0 14px; }
+    #panel-cashflow .cf7-skr { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--muted); margin-top: 10px; }
+    #panel-cashflow .cf7-skr i { width: 9px; height: 9px; border-radius: 3px; background: ${CF7_SKR.boja}; flex-shrink: 0; margin-top: 4px; }
+    #panel-cashflow .cf6-table td.cf7-nula { color: var(--muted-2); }
+    /* razrada mjeseca */
+    .md7 { position: relative; }
+    .md7-title { padding-right: 44px; }
+    .md7-x { position: absolute; top: -6px; right: -6px; width: 38px; height: 38px; display: grid; place-items: center; border-radius: 50%; color: var(--muted); cursor: pointer; transition: background .15s, color .15s; }
+    .md7-x:hover { background: var(--surface-2); color: var(--ink); }
+    .md7-x:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+    .md7-tijek { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+    .md7-top { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 16px 0 12px; }
+    .md7-top > div { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .md7-k { font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+    .md7-v { font-family: var(--font-display); font-size: 21px; line-height: 1.15; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .md7-v.cf6-pos { color: var(--positive); } .md7-v.cf6-neg { color: var(--negative); }
+    .md7-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; gap: 2px; margin-bottom: 4px; }
+    .md7-bar i { display: block; height: 100%; min-width: 2px; }
+    .md7-sek { margin-top: 14px; }
+    .md7-h { display: flex; width: 100%; justify-content: space-between; align-items: baseline; gap: 12px; padding: 4px 0 7px; border-bottom: 1.5px solid var(--ink); text-align: left; cursor: pointer; border-radius: 2px; }
+    .md7-name { font-weight: 600; font-size: 15px; display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+    .md7-key { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex-shrink: 0; }
+    .md7-cnt { font-weight: 400; font-size: 12.5px; color: var(--muted); margin-left: 2px; white-space: nowrap; }
+    .md7-tot { font-family: var(--font-mono); font-weight: 600; font-size: 14.5px; white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+    .md7-tot .cf6-chev { color: var(--muted); transition: transform .18s; transform: rotate(180deg); }
+    .md7-sek.zatv .md7-tot .cf6-chev { transform: none; }
+    .md7-sek.zatv .md7-rows { display: none; }
+    .md7-sek.zatv .md7-h { border-bottom-color: var(--line-strong); }
+    .md7-row { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; gap: 10px; align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+    .md7-date { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .md7-opis { min-width: 0; overflow-wrap: anywhere; }
+    .md7-sub { display: block; color: var(--muted); font-size: 12px; margin-top: 1px; }
+    .md7-amt { font-family: var(--font-mono); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .md7-none { color: var(--muted); grid-template-columns: 1fr; }
+    .md7-uk { display: flex; justify-content: space-between; gap: 12px; margin-top: 16px; padding: 12px 14px; border-radius: 12px; background: var(--ink); color: #fff; font-weight: 600; }
+    .md7-uk span:last-child { font-family: var(--font-mono); white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .md7-note { font-size: 12.5px; color: var(--muted); margin-top: 10px; }
+    .md7-prih { margin-top: 22px; }
+    .md7-actions { justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+    .md7-links { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .md7-otvori { font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin-right: 4px; }
+    .modal-backdrop { overscroll-behavior: contain; }
+    /* Troškovi: veza s Cashflowom */
+    .tn7 { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 18px; margin-bottom: 24px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); }
+    .tn7-t { min-width: 0; }
+    .tn7-h { font-size: 14px; }
+    .tn7-l { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; font-size: 12.5px; color: var(--muted); }
+    .tn7-d { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .tn7-d i { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+    .tn7-d b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
+    .tn7-s { font-size: 12.5px; color: var(--muted); margin-top: 6px; max-width: 88ch; }
+    .tn7 .btn { flex-shrink: 0; }
+    /* prijedlog sati */
+    .hp7-hint { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--muted); margin: -12px 0 14px; }
+    .hp7-dot { width: 8px; height: 8px; border-radius: 50%; background: #b8860b; flex: none; margin-top: 5px; }
+    .day-worker-row .input.dw-hours.is-suggestion, .day-worker-row .input.dw-mar.is-suggestion { color: #7a5c0c; font-style: normal; border-style: dashed; border-color: #cdb36a; background: #fdf9ec; background-blend-mode: normal; }
+    .hp7-table { width: 100%; max-width: 720px; }
+    .hp7-table th, .hp7-table td { white-space: nowrap; }
+    .hp7-table th.text-right, .hp7-table td.text-right { text-align: center; }
+    .hp7-table .hp7-in { width: 58px; max-width: 58px; margin: 0 auto; text-align: center; padding: 7px 6px; }
+    /* spremanje u pozadini */
+    #sp7-traka { position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%); z-index: 190; width: max-content; max-width: min(620px, calc(100vw - 24px)); display: flex; align-items: center; gap: 14px; padding: 12px 14px 12px 18px; border-radius: 14px; background: #3a1f1f; color: #fff; font-size: 13.5px; line-height: 1.4; box-shadow: var(--shadow-lg); }
+    #sp7-traka strong { font-weight: 600; }
+    #sp7-traka button { flex-shrink: 0; padding: 8px 14px; border-radius: 999px; background: #fff; color: #3a1f1f; font-size: 13px; font-weight: 600; cursor: pointer; }
+    #sp7-traka button:disabled { opacity: .55; cursor: default; }
+    /* brže otvaranje prozora; na dodir bez zamućenja pozadine (najskuplji efekt na mobitelu) */
+    .modal-backdrop { animation-duration: .16s; }
+    .modal { animation-duration: .2s; }
+    @media (hover: none) {
+      .modal-backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(10, 10, 10, 0.58); }
+    }
+    @media (max-width: 760px) {
+      .md7-top { gap: 6px; } .md7-top > div { padding: 8px 9px; } .md7-v { font-size: 16px; }
+      .md7-row { grid-template-columns: 40px minmax(0, 1fr) auto; gap: 8px; font-size: 13px; }
+      .md7-name { font-size: 14.5px; flex-wrap: wrap; row-gap: 0; }
+      .md7-cnt { flex-basis: 100%; margin-left: 18px; }
+      .md7-h { align-items: flex-start; }
+      .md7-tot { font-size: 13.5px; padding-top: 1px; }
+      .md7-uk { font-size: 14px; padding: 12px; }
+      .md7-uk span:first-child { white-space: nowrap; }
+      .md7-actions { flex-direction: column; align-items: stretch; }
+      .md7-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+      .md7-otvori { grid-column: 1 / -1; margin: 0 0 2px; }
+      .md7-links .btn { justify-content: center; padding: 10px 2px; font-size: 12.5px; white-space: nowrap; }
+      .md7-actions > .btn { justify-content: center; }
+      .tn7 { flex-direction: column; align-items: stretch; padding: 14px; }
+      .tn7 .btn { align-self: flex-start; }
+      #panel-cashflow .cf7-pk { padding: 8px 12px 8px 10px; font-size: 13px; }
+      #panel-cashflow .cf7-pick-l { width: 100%; margin-bottom: 2px; }
+      #sp7-traka { flex-direction: column; align-items: stretch; gap: 10px; bottom: 16px; width: calc(100vw - 24px); }
+      .hp7-table th, .hp7-table td { padding: 8px 2px; }
+      .hp7-table th:first-child, .hp7-table td:first-child { padding-left: 0; padding-right: 6px; }
+      .hp7-table .hp7-in { width: 38px; max-width: 38px; padding: 7px 2px; font-size: 13px; }
+    }
+    @media print { #sp7-traka, .cf7-godina, .cf7-pick { display: none !important; } }
+  `;
+  document.head.appendChild(st);
+}
+
 async function boot() {
   injectExtraCss();
   injectObracunCss();
@@ -10709,6 +11496,11 @@ async function boot() {
   injectV4Css();
   injectV5Css();
   injectV6Css();
+  injectV7Css();
+  god7Natpisi();
+  sp7Init();
+  const ucitaj7 = API.load();                 // podaci se učitavaju usporedno s provjerom PIN-a
+  ucitaj7.catch(() => {});
   // Restore admin from localStorage if exists
   if (API.pin) {
     try {
@@ -10725,8 +11517,9 @@ async function boot() {
   updateAdminButton();
 
   try {
-    state = await API.load();
+    state = await ucitaj7;
     if (!state || !state.settings) throw new Error('Invalid state');
+    sp7Ucitano();
   } catch (e) {
     console.error('Boot failed', e);
     document.getElementById('boot').innerHTML = `
@@ -10778,6 +11571,9 @@ async function boot() {
   // STO stanje (IOS + uplate); seed iz IOS-a 26.08.2026 ako još ne postoji
   ensureStoStanje();
 
+  // Kooperanti: postojeći unosi Operor Gradnje, DM Baua i Fasada Stanić prelaze u skupinu Kooperanti
+  koopMigracija7();
+
   // Defaultiraj na trenutni kalendarski mjesec (a ne na zadnji mjesec u podacima),
   // tako da ako je netko slučajno otvorio buduće mjesece, navigacija počinje "danas"
   const today = new Date();
@@ -10803,6 +11599,7 @@ async function boot() {
 
   // Initial render
   rerenderActive();
+  sp7Pitaj();
 }
 
 document.addEventListener('DOMContentLoaded', boot);
