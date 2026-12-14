@@ -7002,7 +7002,7 @@ function rspStatus(it, todayISO) {
   return 'active';
 }
 
-function renderRaspored() {
+function renderRasporedV7() {
   const panel = document.getElementById('panel-raspored');
   if (!Array.isArray(state.raspored)) state.raspored = [];
   const items = state.raspored.slice();
@@ -7231,7 +7231,7 @@ function rasporedModal(idx = null, presetMode = null) {
         start, end,
         confirmed: m.root.querySelector('#r-status').value !== 'okvirno',
       };
-      if (idx !== null) state.raspored[idx] = newIt;
+      if (idx !== null) state.raspored[idx] = Object.assign({}, state.raspored[idx], newIt);   // v8: faze, naplata i napomena projekta ostaju
       else state.raspored.push(newIt);
       if (await saveData()) {
         m.close();
@@ -11489,6 +11489,2163 @@ function injectV7Css() {
   document.head.appendChild(st);
 }
 
+/* ============================================================
+   v8 · RASPORED PO FAZAMA
+   · Tab Raspored prati svaki projekt po fazama: koja je faza u
+     tijeku, koliko je posla odrađeno (po udjelima faza), kada
+     projekt po procjeni završava i kako stoji prema planu.
+   · Faze se uređuju za svaki projekt posebno (predlošci Fasada i
+     Unutrašnji radovi ili vlastite faze). Termini faza i plan
+     naplate po fazama (samo postoci) nisu obavezni.
+   · Stvarni početak čita se iz Evidencije sati: prvi dan s
+     upisanim satima za projekt istog naziva (ili naziva
+     odabranog u polju „Sati u Evidenciji sati”). Projekt bez
+     faza vodi se u tijeku dok se na njega upisuju sati (do 21
+     dan od zadnjeg unosa), i kad je planirani kraj prošao.
+     Sati koji su prestali više od 30 dana prije planiranog
+     početka vode se kao raniji posao istog naziva.
+   · Procjena završetka: preostali posao po udjelima faza,
+     planiranim tempom ili dosadašnjim ako je sporiji.
+   · Dva prikaza: Projekti (kartice) i Vremenska crta. „Traži
+     pažnju” stoji ispod popisa, uz „Za ubaciti”.
+   · Bez PIN-a se sve vidi, a ništa se ne može mijenjati.
+   · Unos u state.raspored dobiva nova, neobavezna polja: id,
+     faze, naplata, napomena, sati. Stari unosi rade bez njih.
+   Stare funkcije ostaju u kodu (renderRasporedV7, rasporedModal);
+   ako se novi prikaz ne može iscrtati, otvara se stari.
+   CSS se ubacuje iz app.js da deploy ostane jedan file.
+   ============================================================ */
+/* ---------- v8 · logika rasporeda po fazama (bez DOM-a) ----------
+   Unos u state.raspored: { project, desc, start, end, confirmed } + nova, neobavezna polja
+   { id, faze[], naplata[], napomena, sati }. Stari unosi bez tih polja rade kao i prije. */
+const R8 = (function () {
+  const DAY = 86400000;
+  const MONTHS = ['Siječanj', 'Veljača', 'Ožujak', 'Travanj', 'Svibanj', 'Lipanj', 'Srpanj', 'Kolovoz', 'Rujan', 'Listopad', 'Studeni', 'Prosinac'];
+  const EV_PRIJE = 30;    /* sati koji su prestali više od 30 dana prije planiranog početka su raniji posao istog naziva */
+  const EV_NIZ = 14;      /* dani s razmakom do 14 dana vode se kao jedan neprekinut posao */
+  const EV_SVJEZE = 21;   /* projekt bez faza vodi se u tijeku dok od zadnjih upisanih sati nije prošlo više od 21 dana */
+  const TEMPO_MIN = 0.2;  /* dosadašnji tempo ulazi u procjenu tek kad je odrađeno barem 20 % posla */
+
+  /* ---------- datumi (ISO 'YYYY-MM-DD', lokalno vrijeme) ---------- */
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function toISO(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function parse(iso) { const p = iso.split('-'); return new Date(+p[0], +p[1] - 1, +p[2]); }
+  function isISO(s) {
+    if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const d = parse(s);
+    return !isNaN(d) && toISO(d) === s && +s.slice(0, 4) >= 2000 && +s.slice(0, 4) <= 2100;
+  }
+  function addDays(iso, n) { const d = parse(iso); d.setDate(d.getDate() + n); return toISO(d); }
+  function diffDays(a, b) { return Math.round((parse(b) - parse(a)) / DAY); }
+  /* blagdani i neradni dani u RH (zakon na snazi od 2020.) */
+  const FIKSNI = ['01-01', '01-06', '05-01', '05-30', '06-22', '08-05', '08-15', '11-01', '11-18', '12-25', '12-26'];
+  const hCache = {};
+  function easter(y) { /* Uskrs, gregorijanski kalendar (Meeus/Jones/Butcher) */
+    const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25),
+      g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4,
+      l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451),
+      mo = Math.floor((h + l - 7 * m + 114) / 31), da = ((h + l - 7 * m + 114) % 31) + 1;
+    return y + '-' + pad(mo) + '-' + pad(da);
+  }
+  function holidays(y) {
+    if (hCache[y]) return hCache[y];
+    const e = easter(y), set = {};
+    FIKSNI.forEach(function (x) { set[y + '-' + x] = 1; });
+    set[addDays(e, 1)] = 1;   /* Uskrsni ponedjeljak */
+    set[addDays(e, 60)] = 1;  /* Tijelovo */
+    hCache[y] = set;
+    return set;
+  }
+  function isHoliday(iso) { return !!holidays(+iso.slice(0, 4))[iso]; }
+  function isWeekend(iso) { const g = parse(iso).getDay(); return g === 0 || g === 6; }
+  function isWorkday(iso) { return !isWeekend(iso) && !isHoliday(iso); }
+  /* broj radnih dana (ponedjeljak do petka, bez blagdana) u [a, b], uključivo */
+  function workdays(a, b) {
+    if (!a || !b || b < a) return 0;
+    const n = diffDays(a, b) + 1, rem = n % 7, g = parse(a).getDay();
+    let cnt = Math.floor(n / 7) * 5;
+    for (let i = 0; i < rem; i++) { const x = (g + i) % 7; if (x !== 0 && x !== 6) cnt++; }
+    for (let y = +a.slice(0, 4); y <= +b.slice(0, 4); y++) {
+      const hs = holidays(y);
+      for (const k in hs) if (k >= a && k <= b && !isWeekend(k)) cnt--;
+    }
+    return cnt;
+  }
+  function nextWorkday(iso) { let d = iso; while (!isWorkday(d)) d = addDays(d, 1); return d; }
+  function prevWorkday(iso) { let d = iso; while (!isWorkday(d)) d = addDays(d, -1); return d; }
+  /* n-ti radni dan nakon (n > 0) ili prije (n < 0) zadanog dana */
+  function addWorkdays(iso, n) {
+    let d = iso, left = Math.abs(n);
+    const step = n > 0 ? 1 : -1;
+    while (left > 0) { d = addDays(d, step); if (isWorkday(d)) left--; }
+    return d;
+  }
+  /* n-ti radni dan računajući i zadani dan (ako je radni) */
+  function nthWorkdayFrom(iso, n) { const d = nextWorkday(iso); return n <= 1 ? d : addWorkdays(d, n - 1); }
+  function workdayList(a, b) { const out = []; let d = a; while (d <= b) { if (isWorkday(d)) out.push(d); d = addDays(d, 1); } return out; }
+  function mondayOf(iso) { return addDays(iso, -((parse(iso).getDay() + 6) % 7)); }
+  /* pomak u radnim danima od a do b (s predznakom) */
+  function wdDelta(a, b) {
+    if (a === b) return 0;
+    return b > a ? workdays(addDays(a, 1), b) : -workdays(addDays(b, 1), a);
+  }
+  function shiftWorkdays(iso, n) {
+    if (!isISO(iso) || !n) return iso;
+    return addWorkdays(n > 0 ? prevWorkday(iso) : nextWorkday(iso), n);
+  }
+
+  /* ---------- formati (EU) ---------- */
+  function fmt(iso) { if (!isISO(iso)) return ''; const p = iso.split('-'); return p[2] + '/' + p[1] + '/' + p[0]; }
+  function fmtShort(iso) { if (!isISO(iso)) return ''; const p = iso.split('-'); return p[2] + '/' + p[1]; }
+  function fmtRange(a, b) {
+    if (!isISO(a) && !isISO(b)) return '';
+    if (!isISO(a)) return 'do ' + fmt(b);
+    if (!isISO(b)) return 'od ' + fmt(a);
+    return (a.slice(0, 4) === b.slice(0, 4) ? fmtShort(a) : fmt(a)) + ' – ' + fmt(b);
+  }
+  function fmtRangeShort(a, b) {
+    if (!isISO(a) && !isISO(b)) return '';
+    if (!isISO(a)) return 'do ' + fmtShort(b);
+    if (!isISO(b)) return 'od ' + fmtShort(a);
+    return a === b ? fmtShort(a) : fmtShort(a) + ' – ' + fmtShort(b);
+  }
+  /* datum uz tekuću godinu: bez godine ako je ista kao danas */
+  function fmtNear(iso, t) { return isISO(iso) ? (iso.slice(0, 4) === String(t).slice(0, 4) ? fmtShort(iso) : fmt(iso)) : ''; }
+  function euToISO(eu) {
+    if (!eu) return '';
+    const dig = String(eu).replace(/\D/g, '');
+    if (dig.length !== 8) return '';
+    const iso = dig.slice(4, 8) + '-' + dig.slice(2, 4) + '-' + dig.slice(0, 2);
+    return isISO(iso) ? iso : '';
+  }
+  function plural(n, one, few, many) {
+    n = Math.abs(n); const a = n % 10, b = n % 100;
+    if (a === 1 && b !== 11) return one;
+    if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return few;
+    return many;
+  }
+  function nDana(n) { return n + ' ' + plural(n, 'dan', 'dana', 'dana'); }
+  function nRadnih(n) { return n + ' ' + plural(n, 'radni dan', 'radna dana', 'radnih dana'); }
+  function zaDana(n) { return n === 0 ? 'danas' : n === 1 ? 'sutra' : 'za ' + nDana(n); }
+  function prijeDana(n) { return n === 0 ? 'danas' : n === 1 ? 'jučer' : 'prije ' + nDana(n); }
+  function fmtPct(v) { return String(Math.round(v * 10) / 10).replace('.', ',') + ' %'; }
+  /* 2514.5 → „2.514,5” */
+  function fmtBroj(v) {
+    const x = Math.round((Number(v) || 0) * 10) / 10, neg = x < 0, s = String(Math.abs(x)).split('.');
+    return (neg ? '-' : '') + s[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.') + (s[1] ? ',' + s[1] : '');
+  }
+
+  /* ---------- faze ---------- */
+  function pct(f) { const v = Math.round(Number(f && f.pct) || 0); return v < 0 ? 0 : v > 100 ? 100 : v; }
+  function udio(f) { const v = Number(f && f.udio); return v > 0 ? v : 1; }
+  function faze(p) { return (p && Array.isArray(p.faze)) ? p.faze : []; }
+  function kratko(naziv) { return String(naziv || '').replace(/\s*\([^)]*\)\s*$/, '') || String(naziv || ''); }
+  /* ponderirani udio odrađenog posla, 0..1; null ako projekt nema faza */
+  function progress(p) {
+    const fz = faze(p); if (!fz.length) return null;
+    let W = 0, A = 0;
+    fz.forEach(function (f) { W += udio(f); A += udio(f) * pct(f); });
+    return A / (W * 100);
+  }
+  function allDone(p) { const fz = faze(p); return fz.length > 0 && fz.every(function (f) { return pct(f) === 100; }); }
+  function anyStarted(p) { return faze(p).some(function (f) { return pct(f) > 0; }); }
+  function maxShare(p) {
+    const fz = faze(p); if (!fz.length) return 0;
+    let W = 0, M = 0; fz.forEach(function (f) { W += udio(f); if (udio(f) > M) M = udio(f); });
+    return M / W;
+  }
+  /* cijeli brojevi koji se zbrajaju na 100, svaki najmanje 1 (metoda najvećeg ostatka) */
+  function normalizeUdjeli(fz) {
+    const k = fz.length; if (!k) return [];
+    if (k > 100) return fz.map(function () { return 1; });
+    let W = 0; fz.forEach(function (f) { W += udio(f); });
+    const raw = fz.map(function (f) { return udio(f) / W * 100; });
+    const base = raw.map(function (x) { return Math.floor(x + 1e-9); });
+    const left = 100 - base.reduce(function (a, b) { return a + b; }, 0);
+    const order = raw.map(function (x, i) { return { i: i, r: x - Math.floor(x + 1e-9) }; }).sort(function (a, b) { return b.r - a.r || a.i - b.i; });
+    for (let j = 0; j < left; j++) base[order[j % k].i]++;
+    for (let z = 0; z < k; z++) {           /* nijedna faza ne smije ostati na 0 */
+      if (base[z] >= 1) continue;
+      let big = 0; for (let q = 1; q < k; q++) if (base[q] > base[big]) big = q;
+      base[big]--; base[z] = 1;
+    }
+    return base;
+  }
+  function fazeDated(p) {
+    const fz = faze(p);
+    return fz.length > 0 && fz.every(function (f) { return isISO(f.planOd) && isISO(f.planDo) && f.planOd <= f.planDo; });
+  }
+  function fazeAnyDate(p) { return faze(p).some(function (f) { return isISO(f.planOd) || isISO(f.planDo); }); }
+  /* raspodjela planiranih termina faza po radnim danima razdoblja [a, b], razmjerno udjelima */
+  function distribute(p, a, b) {
+    const fz = faze(p);
+    if (a === undefined) a = p.start;
+    if (b === undefined) b = p.end;
+    if (!fz.length || !isISO(a) || !isISO(b) || b < a) return null;
+    let days = workdayList(a, b);
+    if (!days.length) { days = []; let d = a; while (d <= b) { days.push(d); d = addDays(d, 1); } }
+    const n = days.length, k = fz.length;
+    let W = 0;
+    fz.forEach(function (f) { W += udio(f); });
+    if (n < k) {
+      return fz.map(function (f, i) { const x = Math.min(n - 1, Math.floor(i * n / k)); return { planOd: days[x], planDo: days[x] }; });
+    }
+    const cut = [0];
+    let cum = 0;
+    for (let i = 1; i < k; i++) {
+      cum += udio(fz[i - 1]);
+      cut[i] = Math.min(n - (k - i), Math.max(Math.round(cum / W * n), cut[i - 1] + 1));
+    }
+    cut[k] = n;
+    return fz.map(function (f, j) { return { planOd: days[cut[j]], planDo: days[cut[j + 1] - 1] }; });
+  }
+
+  /* ---------- Evidencija sati ---------- */
+  function norm(s) { return String(s === null || s === undefined ? '' : s).toLowerCase().replace(/đ/g, 'd').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim(); }
+  /* sati po projektu i danu iz state.hours; budući dani se ne broje */
+  function hoursIndex(hours, t) {
+    const ix = {};
+    Object.keys(hours || {}).forEach(function (mk) {
+      const days = (hours[mk] && Array.isArray(hours[mk].days)) ? hours[mk].days : [];
+      days.forEach(function (d) {
+        if (!d || !isISO(d.date) || d.date > t || !d.workers || typeof d.workers !== 'object') return;
+        Object.keys(d.workers).forEach(function (w) {
+          const e = d.workers[w]; if (!e) return;
+          const h = Number(e.hours) || 0, name = String(e.project || '').replace(/\s+/g, ' ').trim();
+          if (!(h > 0) || !name) return;
+          const k = norm(name), r = ix[k] || (ix[k] = { name: name, byDay: {}, days: [] });
+          r.byDay[d.date] = (r.byDay[d.date] || 0) + h;
+        });
+      });
+    });
+    Object.keys(ix).forEach(function (k) { ix[k].days = Object.keys(ix[k].byDay).sort(); });
+    return ix;
+  }
+  /* sati koji pripadaju unosu iz Rasporeda: isti naziv (ili naziv iz polja sati), bez razlike u velikim slovima i dijakritici.
+     sljedeci = planirani početak idućeg unosa istog naziva (ako postoji): sati koji pripadaju njemu ne broje se ovom unosu. */
+  function evidence(p, ix, t, sljedeci) {
+    const naziv = String((p && (p.sati || p.project)) || '').replace(/\s+/g, ' ').trim();
+    const out = { naziv: naziv, povezano: !!(p && p.sati), first: '', last: '', days: 0, hours: 0, ago: null, recent: false, ranije: null };
+    const r = ix && naziv ? ix[norm(naziv)] : null;
+    if (!r) return out;
+    /* niz dana bez prekida duljeg od EV_NIZ dana je jedan posao; niz koji je završio više od EV_PRIJE dana
+       prije planiranog početka je raniji posao istog naziva i ne pripisuje se ovom unosu */
+    const cut = p && isISO(p.start) ? addDays(p.start, -EV_PRIJE) : '';
+    const next = isISO(sljedeci) ? addDays(sljedeci, -EV_PRIJE) : '';
+    const runs = [];
+    r.days.forEach(function (d) {
+      if (d > t) return;
+      const last = runs[runs.length - 1];
+      if (last && diffDays(last[last.length - 1], d) <= EV_NIZ) last.push(d); else runs.push([d]);
+    });
+    let rn = 0, rh = 0, rf = '', rl = '';
+    runs.forEach(function (run) {
+      const old = cut && run[run.length - 1] < cut;
+      if (next && run[run.length - 1] >= next) return;          /* taj niz pripada idućem unosu istog naziva */
+      run.forEach(function (d) {
+        if (old) { rn++; rh += r.byDay[d]; if (!rf) rf = d; rl = d; return; }
+        out.days++; out.hours += r.byDay[d]; if (!out.first) out.first = d; out.last = d;
+      });
+    });
+    out.hours = Math.round(out.hours * 100) / 100;
+    if (rn) out.ranije = { days: rn, hours: Math.round(rh * 100) / 100, first: rf, last: rl };
+    if (out.last) { out.ago = diffDays(out.last, t); out.recent = out.ago <= EV_SVJEZE; }
+    return out;
+  }
+  function hasEv(ev) { return !!(ev && ev.days > 0); }
+  /* planirani početak idućeg unosa koji sate vodi pod istim nazivom kao p ('' ako ga nema) */
+  function sljedeciIsti(p, list) {
+    const k = norm(p.sati || p.project || ''), s = isISO(p.start) ? p.start : '';
+    let u = '';
+    if (!k) return '';
+    (list || []).forEach(function (q) {
+      if (!q || q === p || !isISO(q.start) || norm(q.sati || q.project || '') !== k) return;
+      if (q.start > s && (!u || q.start < u)) u = q.start;
+    });
+    return u;
+  }
+  /* stvarni početak: prvi dan s upisanim satima ili najraniji upisani početak faze */
+  function actualStart(p, ev) {
+    let a = hasEv(ev) ? ev.first : '';
+    faze(p).forEach(function (f) { if (pct(f) > 0 && isISO(f.poceto) && (!a || f.poceto < a)) a = f.poceto; });
+    return a;
+  }
+
+  /* ---------- status i plan ---------- */
+  function status(p, t, ev) {
+    const fz = faze(p);
+    if (fz.length) {
+      if (allDone(p)) return 'done';
+      if (anyStarted(p) || hasEv(ev)) return 'active';
+    } else if (hasEv(ev) && ev.recent) return 'active';
+    if (!isISO(p.start) || !isISO(p.end)) return 'queued';
+    if (!fz.length && p.end < t) return 'done';
+    if (p.start > t) return 'upcoming';
+    return 'active';
+  }
+  function elapsedIn(a, b, t) { /* odrađeni radni dani razdoblja [a, b] prije dana t, udio 0..1 */
+    const y = addDays(t, -1), n = workdays(a, b);
+    if (n === 0) return y >= b ? 1 : 0;
+    if (y < a) return 0;
+    return Math.min(1, workdays(a, y < b ? y : b) / n);
+  }
+  /* koliki je dio posla po planu trebao biti gotov do početka dana t */
+  function plannedProgress(p, t) {
+    if (!isISO(p.start) || !isISO(p.end)) return null;
+    if (fazeDated(p)) {
+      let W = 0, A = 0;
+      faze(p).forEach(function (f) { W += udio(f); A += udio(f) * elapsedIn(f.planOd, f.planDo, t); });
+      return A / W;
+    }
+    return elapsedIn(p.start, p.end, t);
+  }
+  function finishedOn(p) {
+    let m = '';
+    faze(p).forEach(function (f) { if (isISO(f.gotovo) && f.gotovo > m) m = f.gotovo; });
+    return m;
+  }
+  function schedule(p, t, ev) {
+    const st = status(p, t, ev), as = actualStart(p, ev);
+    const o = {
+      status: st, hasDates: isISO(p.start) && isISO(p.end), N: 0, elapsed: 0, timePct: null,
+      plan: null, work: progress(p), projEnd: '', lag: 0, overdue: 0, notStarted: false,
+      startsIn: null, tol: 0, flag: 'none', finished: '', finishLag: null, tempo: 'plan',
+      start: as || (isISO(p.start) ? p.start : ''), startSrc: as ? (hasEv(ev) && ev.first === as ? 'sati' : 'faza') : (isISO(p.start) ? 'plan' : ''),
+      ev: hasEv(ev) ? ev : null
+    };
+    if (st === 'done') {
+      o.finished = finishedOn(p);
+      if (o.finished && o.hasDates) o.finishLag = wdDelta(p.end, o.finished);
+    }
+    if (!o.hasDates) return o;
+    o.N = workdays(p.start, p.end) || 1;
+    const y = addDays(t, -1);
+    o.elapsed = y < p.start ? 0 : workdays(p.start, y < p.end ? y : p.end);
+    o.timePct = Math.min(1, o.elapsed / o.N);
+    o.plan = plannedProgress(p, t);
+    o.startsIn = diffDays(t, p.start);
+    if (st !== 'active') return o;
+    o.overdue = t > p.end ? diffDays(p.end, t) : 0;
+    if (o.work === null) {                      /* bez faza: prati se samo termin */
+      o.projEnd = o.overdue ? '' : p.end;
+      o.flag = o.overdue ? 'overdue' : 'none';
+      return o;
+    }
+    /* procjena: preostali posao po udjelima faza, planiranim tempom ili dosadašnjim ako je sporiji */
+    const radilo = o.start && o.start <= y ? workdays(o.start, y) : 0;
+    let T = o.N;
+    if (o.work >= TEMPO_MIN && radilo > 0 && radilo / o.work > o.N) { T = radilo / o.work; o.tempo = 'stvarni'; }
+    const R = Math.ceil((1 - o.work) * T - 1e-9);
+    o.projEnd = R <= 0 ? prevWorkday(t) : nthWorkdayFrom(t, R);
+    o.lag = wdDelta(p.end, o.projEnd);
+    o.notStarted = o.work === 0 && o.elapsed >= 1 && !hasEv(ev);
+    o.tol = Math.max(2, Math.ceil(maxShare(p) * 0.25 * o.N - 1e-9));
+    if (o.overdue > 0) o.flag = 'overdue';
+    else if (o.notStarted) o.flag = 'notstarted';
+    else if (o.lag >= o.tol) o.flag = 'behind';
+    else if (o.lag <= -o.tol) o.flag = 'ahead';
+    else o.flag = 'ok';
+    return o;
+  }
+  function lateFaza(p, t) {
+    const fz = faze(p);
+    for (let i = 0; i < fz.length; i++) if (isISO(fz[i].planDo) && fz[i].planDo < t && pct(fz[i]) < 100) return fz[i];
+    return null;
+  }
+  /* trenutna faza: { total, active[], next, firstOpen } */
+  function current(p) {
+    const fz = faze(p), act = [];
+    let next = null, firstOpen = -1;
+    fz.forEach(function (f, i) {
+      const v = pct(f);
+      if (v < 100 && firstOpen < 0) firstOpen = i;
+      if (v > 0 && v < 100) act.push({ f: f, i: i });
+      if (v === 0 && !next) next = { f: f, i: i };
+    });
+    return { total: fz.length, active: act, next: next, firstOpen: firstOpen };
+  }
+
+  /* ---------- naplata po fazama ---------- */
+  function obrokState(p, o, t, ev) {
+    const st = status(p, t, ev), fz = faze(p);
+    let when = '', due = false;
+    if (o.uvjet === 'faza') {
+      let f = null; fz.forEach(function (x) { if (x.id === o.fazaId) f = x; });
+      if (f) { when = 'po završetku faze ' + kratko(f.naziv); due = pct(f) === 100; }
+      else { when = 'po završetku svih radova'; due = allDone(p); }
+    } else if (o.uvjet === 'start') {
+      when = 'prije početka radova';
+      due = p.confirmed !== false && (st === 'active' || st === 'done' || st === 'upcoming');
+    } else {
+      when = 'po završetku svih radova'; due = allDone(p) || (!fz.length && st === 'done');
+    }
+    return { state: o.rijeseno ? 'rijeseno' : due ? 'dospjelo' : 'ceka', when: when };
+  }
+  function naplataSum(p, t, ev) {
+    const s = { rijeseno: 0, dospjelo: 0, ceka: 0, total: 0, n: 0 };
+    (Array.isArray(p.naplata) ? p.naplata : []).forEach(function (o) {
+      const v = Number(o.pct) || 0; s[obrokState(p, o, t, ev).state] += v; s.total += v; s.n++;
+    });
+    return s;
+  }
+  function dueObroci(p, t, ev) {
+    return (Array.isArray(p.naplata) ? p.naplata : []).filter(function (o) { return obrokState(p, o, t, ev).state === 'dospjelo'; });
+  }
+
+  /* ---------- što traži pažnju ---------- */
+  function attention(list, t, evOf) {
+    const out = [];
+    list.forEach(function (p) {
+      const ev = evOf ? evOf(p) : null, s = schedule(p, t, ev);
+      if (s.status === 'active' && s.hasDates) {
+        if (s.work === null) {
+          if (s.flag === 'overdue' && s.ev) out.push({ id: p.id, lvl: 3, kind: 'overdue', name: p.project, text: 'Planirani kraj ' + fmt(p.end) + ' prošao je ' + prijeDana(s.overdue) + ', a sati se i dalje upisuju.', savjet: 'Pomakni kraj ili postavi faze.' });
+        } else if (s.flag === 'overdue') {
+          out.push({ id: p.id, lvl: 3, kind: 'overdue', name: p.project, text: 'Planirani rok je prošao ' + prijeDana(s.overdue) + '. Procjena završetka: ' + fmt(s.projEnd) + '.' });
+        } else if (s.flag === 'notstarted') {
+          out.push({ id: p.id, lvl: 2, kind: 'notstarted', name: p.project, text: 'Planirani početak bio je ' + fmt(p.start) + ', a nijedna faza nije započeta.' });
+        } else {
+          const lf = lateFaza(p, t);
+          if (lf) out.push({ id: p.id, lvl: 2, kind: 'faza', name: p.project, text: 'Faza ' + kratko(lf.naziv) + ' po planu je trebala završiti ' + fmt(lf.planDo) + '.' });
+          else if (s.flag === 'behind') out.push({ id: p.id, lvl: 2, kind: 'behind', name: p.project, text: 'Oko ' + nRadnih(s.lag) + ' iza plana. Procjena završetka: ' + fmt(s.projEnd) + '.' });
+        }
+      }
+      dueObroci(p, t, ev).forEach(function (o) {
+        const lbl = o.naziv + ' (' + fmtPct(Number(o.pct) || 0) + '): ', os = obrokState(p, o, t, ev);
+        let txt;
+        if (o.uvjet === 'start') {
+          if (s.status === 'upcoming' && s.startsIn > 14) return;
+          txt = lbl + 'uplata nije evidentirana, a radovi ' + (s.status === 'upcoming' ? 'počinju ' + zaDana(s.startsIn) : s.status === 'done' ? 'su završeni' : 'su počeli') + '.';
+        } else if (o.uvjet === 'faza' && os.when.indexOf('faze') > -1) {
+          txt = lbl + 'može se fakturirati, ' + os.when.replace('po završetku faze ', 'faza ') + ' je završena.';
+        } else {
+          txt = lbl + 'može se fakturirati, svi radovi su završeni.';
+        }
+        out.push({ id: p.id, lvl: 1, kind: 'naplata', name: p.project, text: txt });
+      });
+    });
+    out.sort(function (a, b) { return b.lvl - a.lvl; });
+    return out;
+  }
+
+  /* ---------- sažetak za poruku ---------- */
+  function sazetak(list, t, evOf) {
+    const act = [], up = [], que = [], due = [], L = [];
+    const rows = list.map(function (p) { const ev = evOf ? evOf(p) : null; return { p: p, s: schedule(p, t, ev) }; });
+    rows.sort(function (a, b) { const x = a.s.start || '9', y = b.s.start || '9'; return x < y ? -1 : x > y ? 1 : 0; });
+    rows.forEach(function (r) {
+      const p = r.p, s = r.s, c = current(p), line = '• ' + p.project + ': ';
+      if (s.status === 'active') {
+        const bits = [];
+        if (s.work !== null) {
+          bits.push(Math.round(s.work * 100) + ' %');
+          if (c.firstOpen > -1) bits.push('faza ' + (c.firstOpen + 1) + ' od ' + c.total);
+        } else bits.push(s.startSrc === 'sati' ? 'u tijeku od ' + fmt(s.start) : 'u tijeku', 'faze nisu postavljene');
+        if (s.hasDates && s.work !== null) {
+          if (s.flag === 'overdue') bits.push('rok ' + fmt(p.end) + ' je prošao, procjena ' + fmt(s.projEnd));
+          else if (s.flag === 'notstarted') bits.push('nije počelo, plan početka bio je ' + fmt(p.start));
+          else if (s.flag === 'behind') bits.push('oko ' + nRadnih(s.lag) + ' iza plana, procjena ' + fmt(s.projEnd));
+          else if (s.flag === 'ahead') bits.push('ispred plana, rok ' + fmt(p.end));
+          else bits.push('po planu, rok ' + fmt(p.end));
+        } else if (s.hasDates) bits.push(s.flag === 'overdue' ? 'planirani kraj ' + fmt(p.end) + ' je prošao' : 'rok ' + fmt(p.end));
+        else bits.push('bez termina');
+        act.push(line + bits.join(', '));
+      } else if (s.status === 'upcoming') {
+        up.push(line + fmtRange(p.start, p.end) + (p.confirmed === false ? ', okvirno' : ''));
+      } else if (s.status === 'queued') {
+        que.push('• ' + p.project + (p.confirmed === false ? ' (okvirno)' : ''));
+      }
+    });
+    attention(list, t, evOf).forEach(function (a) { if (a.kind === 'naplata') due.push('• ' + a.name + ': ' + a.text); });
+    L.push('*Raspored · ' + fmt(t) + '*');
+    if (act.length) L.push('', '*U tijeku (' + act.length + ')*', act.join('\n'));
+    if (up.length) L.push('', '*Slijedi (' + up.length + ')*', up.join('\n'));
+    if (que.length) L.push('', '*Čeka termin (' + que.length + ')*', que.join('\n'));
+    if (due.length) L.push('', '*Za naplatu (' + due.length + ')*', due.join('\n'));
+    if (!act.length && !up.length && !que.length) L.push('', 'Nema tekućih ni nadolazećih projekata.');
+    return L.join('\n');
+  }
+
+  /* ---------- vremenska crta ---------- */
+  /* zauzeće: od stvarnog početka (ako je poznat) do planiranog kraja; projekt u tijeku traje barem do danas ili do procjene */
+  function span(p, t, ev) {
+    if (!isISO(p.start) || !isISO(p.end)) return null;
+    const s = schedule(p, t, ev), a = s.start || p.start;
+    let b = p.end < a ? a : p.end;
+    if (s.status === 'active') { if (s.projEnd && s.projEnd > b) b = s.projEnd; if (t > b) b = t; }
+    if (s.status === 'done') { const f = s.finished || (s.ev ? s.ev.last : ''); if (f && f >= a) b = f; }
+    return { a: a, b: b, status: s.status };
+  }
+  /* najviše projekata istovremeno na bilo koji dan u [a, b]; sp = popis zauzeća projekata koji nisu završeni */
+  function concurrency(sp, a, b) {
+    let max = 0, d = a;
+    while (d <= b) {
+      let c = 0;
+      for (let i = 0; i < sp.length; i++) if (sp[i].a <= d && sp[i].b >= d) c++;
+      if (c > max) max = c;
+      d = addDays(d, 1);
+    }
+    return max;
+  }
+
+  /* ---------- predlošci faza ---------- */
+  const PREDLOSCI = {
+    fasada: {
+      naziv: 'Fasada', opis: 'sa skelom · 6 faza',
+      faze: [['Postavljanje skele', 6], ['Lijepljenje izolacije (tiplanje)', 36], ['Mrežica i impregnacija (kutnici)', 35], ['Završna žbuka', 14], ['Skidanje skele', 6], ['Ostalo (dorade, popravci, čišćenje)', 3]]
+    },
+    unutra: {
+      naziv: 'Unutrašnji radovi', opis: 'knauf · bez skele · 4 faze',
+      faze: [['Potkonstrukcija (profili)', 30], ['Izolacija i oblaganje pločama', 40], ['Bandažiranje i gletanje', 25], ['Ostalo (dorade, popravci, čišćenje)', 5]]
+    },
+    prazno: { naziv: 'Bez faza', opis: 'faze dodaješ sam', faze: [] }
+  };
+  let seq = 0;
+  function uid(prefix) { seq++; return prefix + Date.now().toString(36) + seq.toString(36) + Math.random().toString(36).slice(2, 6); }
+  function fazeIzPredloska(key) {
+    const tp = PREDLOSCI[key] || PREDLOSCI.prazno;
+    return tp.faze.map(function (x) { return { id: uid('f'), naziv: x[0], udio: x[1], pct: 0, planOd: '', planDo: '', poceto: '', gotovo: '' }; });
+  }
+  /* brzi upis stanja: faze prije odabrane su gotove (bez datuma), odabrana dobiva postotak, kasnije su na nuli */
+  function postaviStanje(p, idx, v) {
+    faze(p).forEach(function (f, i) {
+      if (i < idx) { if (pct(f) < 100) { f.pct = 100; if (!isISO(f.gotovo)) f.gotovo = ''; } }
+      else if (i === idx) { f.pct = v; if (v === 0) f.poceto = ''; f.gotovo = ''; }
+      else { f.pct = 0; f.poceto = ''; f.gotovo = ''; }
+    });
+  }
+
+  return {
+    MONTHS: MONTHS, PREDLOSCI: PREDLOSCI, EV_PRIJE: EV_PRIJE, EV_SVJEZE: EV_SVJEZE,
+    pad: pad, toISO: toISO, parse: parse, isISO: isISO, addDays: addDays, diffDays: diffDays, isWorkday: isWorkday,
+    isHoliday: isHoliday, isWeekend: isWeekend, easter: easter,
+    workdays: workdays, nextWorkday: nextWorkday, prevWorkday: prevWorkday, addWorkdays: addWorkdays, nthWorkdayFrom: nthWorkdayFrom,
+    workdayList: workdayList, mondayOf: mondayOf, wdDelta: wdDelta, shiftWorkdays: shiftWorkdays,
+    fmt: fmt, fmtShort: fmtShort, fmtRange: fmtRange, fmtRangeShort: fmtRangeShort, fmtNear: fmtNear, euToISO: euToISO, plural: plural,
+    nDana: nDana, nRadnih: nRadnih, zaDana: zaDana, prijeDana: prijeDana, fmtPct: fmtPct, fmtBroj: fmtBroj,
+    pct: pct, udio: udio, faze: faze, kratko: kratko, progress: progress, allDone: allDone, anyStarted: anyStarted, maxShare: maxShare,
+    normalizeUdjeli: normalizeUdjeli, fazeDated: fazeDated, fazeAnyDate: fazeAnyDate, distribute: distribute,
+    norm: norm, hoursIndex: hoursIndex, evidence: evidence, hasEv: hasEv, sljedeciIsti: sljedeciIsti, actualStart: actualStart,
+    status: status, plannedProgress: plannedProgress, finishedOn: finishedOn, schedule: schedule, lateFaza: lateFaza, current: current,
+    obrokState: obrokState, naplataSum: naplataSum, dueObroci: dueObroci, attention: attention, sazetak: sazetak, span: span, concurrency: concurrency,
+    uid: uid, fazeIzPredloska: fazeIzPredloska, postaviStanje: postaviStanje
+  };
+})();
+
+/* ---------- v8 · prikaz taba Raspored ---------- */
+const rsp8 = (function () {
+  const C = R8, h = escapeHtml;
+  const ZOOMS = [{ k: '1 mj', d: 31 }, { k: '3 mj', d: 92 }, { k: '6 mj', d: 183 }, { k: '12 mj', d: 366 }];
+  const ui = { view: 'projekti', showDone: false, openId: null, fazaOpen: null, edit: false, obrokOpen: null, zoom: -1, tlDone: false, tlScroll: null, sheetIn: false, focus: null, hist: false, back: false };
+  let T = '', ix = {}, evC = {}, sC = {}, bound = false, pickerRef = null, modalRef = null, ptrDown = false, pending = false, resizeT = null, pan = null, skipClick = false;
+
+  /* ---------- pomoćne ---------- */
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function panel() { return document.getElementById('panel-raspored'); }
+  function mount(id) { let el = document.getElementById(id); if (!el) { el = document.createElement('div'); el.id = id; document.body.appendChild(el); } return el; }
+  function rows() { return state.raspored.filter(function (p) { return p && typeof p === 'object'; }); }
+  function byId(id) { const L = state.raspored; for (let i = 0; i < L.length; i++) if (L[i] && L[i].id === id) return L[i]; return null; }
+  function cur() { return ui.openId ? byId(ui.openId) : null; }
+  function findIn(arr, id) { arr = Array.isArray(arr) ? arr : []; for (let i = 0; i < arr.length; i++) if (arr[i] && arr[i].id === id) return arr[i]; return null; }
+  function nabroji(a) { return a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' i ' + a[a.length - 1]; }
+  function isCoarse() { return (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) || window.innerWidth < 600; }
+  function svg(path, w) { w = w || 16; return '<svg viewBox="0 0 24 24" width="' + w + '" height="' + w + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + path + '</svg>'; }
+  const IC = {
+    plus: svg('<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>'),
+    close: svg('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', 18),
+    left: svg('<polyline points="15 18 9 12 15 6"/>'),
+    right: svg('<polyline points="9 18 15 12 9 6"/>'),
+    down: svg('<polyline points="6 9 12 15 18 9"/>'),
+    up: svg('<polyline points="18 15 12 9 6 15"/>'),
+    cal: svg('<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>'),
+    edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>'),
+    trash: svg('<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>'),
+    check: svg('<polyline points="20 6 9 17 4 12"/>', 14)
+  };
+  function ring(v) {
+    if (v >= 100) return '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#3d6b4d"/><polyline points="7 12.5 10.5 16 17 9" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const c = 2 * Math.PI * 9, d = (v / 100) * c;
+    return '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="#d4d2cb" stroke-width="2.5"/>' +
+      (v > 0 ? '<circle cx="12" cy="12" r="9" fill="none" stroke="#3d6b4d" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="' + d.toFixed(2) + ' ' + c.toFixed(2) + '" transform="rotate(-90 12 12)"/>' : '') + '</svg>';
+  }
+
+  /* ---------- podaci ---------- */
+  /* svaki unos dobiva id (stari unosi ga nemaju); ostala polja se ne diraju.
+     Id-jevi faza i obroka moraju biti jedinstveni i od običnih znakova jer se upisuju u HTML. */
+  const OKID = /^[A-Za-z0-9_-]{1,48}$/;
+  function okId(x, used) { return typeof x === 'string' && OKID.test(x) && !used[x]; }
+  function prep() {
+    if (!Array.isArray(state.raspored)) state.raspored = [];
+    const used = {};
+    state.raspored.forEach(function (p) {
+      if (!p || typeof p !== 'object') return;
+      if (!okId(p.id, used)) p.id = C.uid('p');
+      used[p.id] = 1;
+      const fu = {}, ou = {};
+      if (Array.isArray(p.faze)) p.faze.forEach(function (f) {
+        if (!f || typeof f !== 'object') return;
+        if (!okId(f.id, fu)) {
+          const stari = f.id, novi = C.uid('f');
+          if (typeof stari === 'string' && !fu[stari] && Array.isArray(p.naplata)) p.naplata.forEach(function (o) { if (o && o.fazaId === stari) o.fazaId = novi; });
+          f.id = novi;
+        }
+        fu[f.id] = 1;
+      });
+      if (Array.isArray(p.naplata)) p.naplata.forEach(function (o) {
+        if (!o || typeof o !== 'object') return;
+        if (!okId(o.id, ou)) o.id = C.uid('o');
+        ou[o.id] = 1;
+        if (o.fazaId && (typeof o.fazaId !== 'string' || !OKID.test(o.fazaId))) o.fazaId = '';
+      });
+    });
+    T = localTodayISO();
+    ix = C.hoursIndex(state.hours, T);
+    evC = {}; sC = {};
+  }
+  function ev(p) { return evC[p.id] || (evC[p.id] = C.evidence(p, ix, T, C.sljedeciIsti(p, state.raspored))); }
+  function S(p) { return sC[p.id] || (sC[p.id] = C.schedule(p, T, ev(p))); }
+  function fresh() { evC = {}; sC = {}; }
+  function mozeUrediti() {
+    if (isAdmin) return true;
+    toast('Za izmjene se prijavi PIN-om.', 'error');
+    render();
+    return false;
+  }
+  function commit(keepFocus) {
+    saveData();                                   /* sprema u pozadini i samo javlja ako ne uspije */
+    render(keepFocus);
+  }
+  /* promjena iz polja: iscrtaj tek nakon što klik koji je u tijeku završi */
+  function commitSoon() {
+    saveData();
+    fresh();
+    if (ptrDown) { pending = true; return; }
+    window.requestAnimationFrame(function () { render(true); });
+  }
+
+  /* ---------- obavijest s poništavanjem, prozor, potvrda ---------- */
+  function note(msg, type, undo) {
+    if (!undo) { toast(msg, type || ''); return; }
+    const wrap = document.getElementById('toastMount'); if (!wrap) return;
+    const el = document.createElement('div'), sp = document.createElement('span'), b = document.createElement('button');
+    el.className = 'toast r8-toast' + (type ? ' ' + type : '');
+    sp.textContent = msg; b.type = 'button'; b.textContent = 'Poništi';
+    const timer = setTimeout(function () { el.remove(); }, 6500);
+    b.addEventListener('click', function () { clearTimeout(timer); el.remove(); if (isAdmin) undo(); });
+    el.appendChild(sp); el.appendChild(b); wrap.appendChild(el);
+  }
+  function openModal(html, opts) {
+    opts = opts || {};
+    if (modalRef) modalRef.close();
+    closePicker();
+    const ref = { root: null, close: null };
+    const m = modal('<div class="r8-modal">' + html + '</div>', {
+      wide: !!opts.wide,
+      onClose: function () { if (modalRef === ref) modalRef = null; closePicker(); if (opts.onClose) opts.onClose(); }
+    });
+    ref.root = m.root; ref.close = m.close; modalRef = ref;
+    if (!isCoarse()) { const f = m.root.querySelector('[data-autofocus]'); if (f) { try { f.focus(); } catch (e) { /* nije bitno */ } } }
+    return ref;
+  }
+  function confirmBox(o) {
+    return new Promise(function (resolve) {
+      let done = false;
+      const m = openModal('<div class="modal-title">' + h(o.title) + '</div><div class="modal-sub" style="margin-bottom:0">' + h(o.text) + '</div>' +
+        '<div class="modal-actions"><button type="button" class="btn" data-m="no">' + h(o.no || 'Odustani') + '</button><button type="button" class="btn ' + (o.danger ? 'btn-danger' : 'btn-primary') + '" data-m="yes" data-autofocus>' + h(o.yes || 'Potvrdi') + '</button></div>',
+        { onClose: function () { if (!done) { done = true; resolve(false); } } });
+      m.root.addEventListener('click', function (e) {
+        const b = e.target.closest('[data-m]'); if (!b) return;
+        done = true; const v = b.dataset.m === 'yes'; m.close(); resolve(v);
+      });
+    });
+  }
+
+  /* ---------- polje za datum: maska DD/MM/YYYY i mali kalendar ---------- */
+  function dateField(label, iso, o) {
+    o = o || {};
+    const id = o.id || ('r8d-' + (o.fid || o.oid || 'x') + '-' + (o.k || 'd'));
+    return '<div class="r8-df"><label class="r8-df-l" for="' + id + '">' + label + '</label><span class="r8-df-w"><input class="input r8-date" id="' + id + '" type="text" inputmode="numeric" placeholder="' + (isCoarse() ? 'Odaberi' : 'DD/MM/YYYY') + '" maxlength="10" autocomplete="off" value="' + C.fmt(iso) + '"' +
+      (o.act ? ' data-r8c="' + o.act + '"' : '') + (o.fid ? ' data-fid="' + o.fid + '"' : '') + (o.oid ? ' data-oid="' + o.oid + '"' : '') + (o.k ? ' data-k="' + o.k + '"' : '') +
+      (o.clear ? ' data-clear="1"' : '') + (o.min ? ' data-min="' + o.min + '"' : '') + (isCoarse() ? ' readonly' : '') + '>' +
+      '<button type="button" class="r8-df-b" data-r8-pick aria-label="Otvori kalendar">' + IC.cal + '</button></span></div>';
+  }
+  function maskDate(el, e) {
+    const type = e.inputType || '';
+    let v = el.value, pos = el.selectionStart || 0;
+    el.classList.remove('invalid');
+    if (type.indexOf('delete') === 0) { if (v.length > 10) el.value = v.slice(0, 10); el._lv = el.value; return; }
+    if (type === 'insertFromPaste' || type === 'insertFromDrop') {
+      const dg = v.replace(/\D/g, '').slice(0, 8);
+      let out = dg;
+      if (dg.length >= 5) out = dg.slice(0, 2) + '/' + dg.slice(2, 4) + '/' + dg.slice(4);
+      else if (dg.length >= 3) out = dg.slice(0, 2) + '/' + dg.slice(2);
+      el.value = out; el._lv = out; return;
+    }
+    const last = v.charAt(pos - 1);
+    if (last && !/[\d/]/.test(last)) { el.value = el._lv || ''; try { el.setSelectionRange(el._ls || 0, el._ls || 0); } catch (x) { /* nije bitno */ } return; }
+    if (v.length > 10) v = v.slice(0, 10);
+    if ((pos === 2 || pos === 5) && /\d/.test(last) && v.charAt(pos) !== '/' && v.length === pos) { v += '/'; pos++; }
+    el.value = v; try { el.setSelectionRange(pos, pos); } catch (x) { /* nije bitno */ }
+    el._lv = v;
+  }
+  function closePicker() {
+    if (!pickerRef) return;
+    const r = pickerRef; pickerRef = null; r.el.remove();
+    document.removeEventListener('pointerdown', r.out, true);
+    window.removeEventListener('scroll', r.scr, true);
+    window.removeEventListener('resize', r.scr);
+  }
+  function openPicker(input) {
+    if (pickerRef && pickerRef.input === input) { closePicker(); return; }
+    closePicker();
+    if (!input) return;
+    if (input.readOnly) { try { input.blur(); } catch (e) { /* nije bitno */ } }
+    const t = localTodayISO(), iso = C.euToISO(input.value), min = C.isISO(input.dataset.min) ? input.dataset.min : '';
+    const base = iso || (min && min > t ? min : t), sheet = isCoarse();
+    let y = +base.slice(0, 4), m = +base.slice(5, 7) - 1;
+    const el = document.createElement('div');
+    el.className = 'r8-dp' + (sheet ? ' r8-dp-sheet' : '');
+    el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', 'Odabir datuma');
+    function place() {
+      if (sheet) return;
+      const r = input.getBoundingClientRect(), bw = 300, bh = el.offsetHeight || 350, vw = window.innerWidth, vh = window.innerHeight;
+      let top = r.bottom + 6; if (top + bh > vh - 8) top = Math.max(8, r.top - bh - 6);
+      el.style.left = Math.round(Math.min(Math.max(8, r.left), vw - bw - 8)) + 'px';
+      el.style.top = Math.round(top) + 'px';
+    }
+    function draw() {
+      const off = (new Date(y, m, 1).getDay() + 6) % 7, dim = new Date(y, m + 1, 0).getDate();
+      let cells = '';
+      for (let i = 0; i < off; i++) cells += '<span></span>';
+      for (let d = 1; d <= dim; d++) {
+        const di = y + '-' + C.pad(m + 1) + '-' + C.pad(d);
+        cells += '<button type="button" class="r8-dp-d' + (di === iso ? ' sel' : '') + (di === t ? ' today' : '') + (C.isWorkday(di) ? '' : ' we') + '" data-d="' + di + '"' + (min && di < min ? ' disabled' : '') + ' aria-label="' + C.fmt(di) + (C.isHoliday(di) ? ', blagdan' : '') + '"' + (C.isHoliday(di) ? ' title="Blagdan"' : '') + '>' + d + '</button>';
+      }
+      el.innerHTML = '<div class="r8-dp-box"><div class="r8-dp-head"><button type="button" class="r8-dp-nav" data-n="-1" aria-label="Prethodni mjesec">' + IC.left + '</button><div class="r8-dp-title">' + C.MONTHS[m] + ' ' + y + '</div><button type="button" class="r8-dp-nav" data-n="1" aria-label="Sljedeći mjesec">' + IC.right + '</button></div>' +
+        '<div class="r8-dp-wd"><span>P</span><span>U</span><span>S</span><span>Č</span><span>P</span><span>S</span><span>N</span></div><div class="r8-dp-grid">' + cells + '</div>' +
+        '<div class="r8-dp-foot"><button type="button" class="btn btn-sm" data-today' + (min && t < min ? ' disabled' : '') + '>Danas</button>' + (input.dataset.clear ? '<button type="button" class="btn btn-sm" data-clear>Bez datuma</button>' : '') + '<span class="sp"></span><button type="button" class="btn btn-sm btn-ghost" data-close>Zatvori</button></div></div>';
+      place();
+    }
+    function pick(v) {
+      input.value = v ? C.fmt(v) : ''; input.classList.remove('invalid');
+      closePicker();
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    el.addEventListener('click', function (e) {
+      e.stopPropagation();
+      const b = e.target.closest('button');
+      if (!b) { if (sheet && e.target === el) closePicker(); return; }
+      if (b.dataset.n) { m += +b.dataset.n; if (m < 0) { m = 11; y--; } if (m > 11) { m = 0; y++; } draw(); }
+      else if (b.dataset.d) pick(b.dataset.d);
+      else if (b.hasAttribute('data-today')) pick(t);
+      else if (b.hasAttribute('data-clear')) pick('');
+      else closePicker();
+    });
+    const ref = {
+      el: el, input: input,
+      out: function (e) { if (!el.contains(e.target) && e.target !== input && !(e.target.closest && e.target.closest('[data-r8-pick]'))) closePicker(); },
+      scr: function (e) { if (sheet || (e && e.target && e.target.nodeType === 1 && el.contains(e.target))) return; closePicker(); }
+    };
+    mount('r8-pop-mount').appendChild(el); pickerRef = ref; draw();
+    document.addEventListener('pointerdown', ref.out, true);
+    window.addEventListener('scroll', ref.scr, true);
+    window.addEventListener('resize', ref.scr);
+  }
+
+  /* ---------- zajednički dijelovi prikaza ---------- */
+  function flagChip(s) {
+    if (s.flag === 'overdue') return '<span class="r8-chip bad">rok prošao</span>';
+    if (s.flag === 'notstarted') return '<span class="r8-chip warn">nije počelo</span>';
+    if (s.flag === 'behind') return '<span class="r8-chip warn">iza plana</span>';
+    if (s.flag === 'ahead') return '<span class="r8-chip ok">ispred plana</span>';
+    if (s.flag === 'ok') return '<span class="r8-chip ok">po planu</span>';
+    return '';
+  }
+  /* traka napretka: jedan dio po fazi, širina po udjelu; tick = gdje bismo po planu trebali biti danas */
+  function barHTML(p, s, big) {
+    const fz = C.faze(p);
+    if (!fz.length) return '';
+    const segs = fz.map(function (f) {
+      const v = C.pct(f);
+      return '<div class="r8-pseg' + (v > 0 && v < 100 ? ' part' : '') + '" style="flex:' + C.udio(f) + ' 1 0" title="' + h(f.naziv) + ' · ' + v + ' %"><i style="width:' + v + '%"></i></div>';
+    }).join('');
+    let tick = '';
+    if (big && s.status === 'active' && s.hasDates && s.plan !== null) {
+      const x = Math.round(s.plan * 1000) / 10;
+      tick = '<span class="r8-ptick' + (x < 8 ? ' l' : x > 92 ? ' r' : '') + '" style="left:' + x + '%" title="Gdje bismo po planu trebali biti danas"><b>plan</b></span>';
+    }
+    return '<div class="r8-pbar' + (big ? ' big' : '') + '" role="img" aria-label="Napredak po fazama: ' + Math.round((s.work || 0) * 100) + ' %">' + segs + tick + '</div>';
+  }
+  function nowLine(p) {
+    const c = C.current(p);
+    if (!c.total) return '';
+    if (C.allDone(p)) return 'Sve faze su gotove';
+    if (c.active.length) {
+      const nos = c.active.map(function (x) { return x.i + 1; });
+      return '<span class="r8-pc-k">' + (nos.length > 1 ? 'Faze ' + nabroji(nos) : 'Faza ' + nos[0]) + ' od ' + c.total + '</span>' +
+        c.active.map(function (x) { return '<b>' + h(C.kratko(x.f.naziv)) + '</b> <span class="mono">' + C.pct(x.f) + ' %</span>'; }).join(', ');
+    }
+    if (!C.anyStarted(p)) return '<span class="r8-pc-k">Prva faza</span><b>' + h(C.kratko(p.faze[0].naziv)) + '</b>';
+    return '<span class="r8-pc-k">Faza ' + (c.next.i + 1) + ' od ' + c.total + ' · slijedi</span><b>' + h(C.kratko(c.next.f.naziv)) + '</b>';
+  }
+  function titleHTML(p) { return '<span class="r8-pc-name">' + h(p.project || '') + '</span>' + (p.desc ? '<span class="r8-pc-desc">' + h(p.desc) + '</span>' : ''); }
+  function fazaCountTxt(p) { const n = C.faze(p).length; return n ? n + ' ' + C.plural(n, 'faza', 'faze', 'faza') : ''; }
+  function termTxt(p, s) { return s.hasDates ? C.fmtRange(s.start && s.start <= p.end ? s.start : p.start, p.end) : 'bez termina'; }
+  function openAttrs(p, focus) { return ' data-r8-open="' + p.id + '"' + (focus ? ' data-r8-focus="' + focus + '"' : '') + ' tabindex="0" role="button" aria-label="Otvori projekt ' + h(p.project || '') + '"'; }
+
+  /* ---------- zaglavlje ---------- */
+  function headHTML() {
+    return '<div class="page-head r8-head"><div class="page-title-block"><div class="page-eyebrow">Plan radova</div><h1 class="page-title">Raspored <em>projekata</em></h1></div>' +
+      '<div class="page-actions"><div class="toggle r8-views" role="group" aria-label="Prikaz">' +
+      '<button type="button" data-r8="view" data-v="projekti" class="' + (ui.view === 'projekti' ? 'active' : '') + '" aria-pressed="' + (ui.view === 'projekti') + '">Projekti</button>' +
+      '<button type="button" data-r8="view" data-v="crta" class="' + (ui.view === 'crta' ? 'active' : '') + '" aria-pressed="' + (ui.view === 'crta') + '">Vremenska crta</button></div>' +
+      (isAdmin ? '<button type="button" class="btn btn-primary" data-r8="add-project">' + IC.plus + 'Dodaj projekt</button>' : '') + '</div></div>';
+  }
+
+  /* ---------- prikaz: projekti ---------- */
+  function cardActive(p, s, due) {
+    const w = s.work, fz = C.faze(p);
+    let mid = '', now = '', chips = '', right = '';
+    if (fz.length) {
+      mid = '<div class="r8-pc-bar">' + barHTML(p, s, false) + '<span class="r8-pc-pct">' + Math.round(w * 100) + ' %</span></div>';
+      now = nowLine(p);
+    } else {
+      if (s.ev) mid = '<div class="r8-pc-bar txt"><span><b>' + C.nDana(s.ev.days) + ' rada</b> · zadnji unos ' + C.fmtNear(s.ev.last, T) + '</span></div>';
+      now = '<span class="r8-pc-nof">Faze nisu postavljene</span>' + (isAdmin ? '<span class="r8-pc-set" data-r8-open="' + p.id + '" data-r8-focus="faze">Postavi faze</span>' : '');
+    }
+    if (due) chips += '<span class="r8-chip info">za naplatu</span>';
+    if (s.hasDates) chips += flagChip(s);
+    if (p.confirmed === false) chips += '<span class="r8-chip out">okvirno</span>';
+    if (w !== null && s.hasDates && (s.flag === 'behind' || s.flag === 'overdue' || s.flag === 'notstarted')) {
+      right = '<span class="r8-pc-est' + (s.flag === 'overdue' ? ' bad' : '') + '">procjena ' + C.fmtNear(s.projEnd, T) + '</span>';
+    }
+    return '<article class="r8-pc a f-' + s.flag + '"' + openAttrs(p) + '>' +
+      '<div class="r8-pc-title">' + titleHTML(p) + '</div>' + mid +
+      '<div class="r8-pc-now">' + now + '</div>' +
+      '<div class="r8-pc-foot"><span class="r8-pc-date">' + termTxt(p, s) + right + '</span>' + (chips ? '<span class="r8-pc-chips">' + chips + '</span>' : '') + '</div>' +
+      '</article>';
+  }
+  function cardUpcoming(p, s, due) {
+    const chips = (due ? '<span class="r8-chip info">čeka avans</span>' : '') + (p.confirmed === false ? '<span class="r8-chip out">okvirno</span>' : '');
+    const fc = fazaCountTxt(p);
+    return '<article class="r8-pc u"' + openAttrs(p) + '>' +
+      '<div class="r8-pc-title">' + titleHTML(p) + '</div>' +
+      '<div class="r8-pc-foot"><span class="r8-pc-date">' + C.fmtRange(p.start, p.end) + '</span>' + (chips ? '<span class="r8-pc-chips">' + chips + '</span>' : '') + '</div>' +
+      '<div class="r8-pc-sub">počinje ' + C.zaDana(s.startsIn) + ' · ' + C.nRadnih(s.N) + (fc ? ' · ' + fc : '') + '</div></article>';
+  }
+  function doneSub(p, s) {
+    if (s.finished) return 'završeno ' + C.fmt(s.finished) + (s.finishLag === null ? '' : ' · ' + (s.finishLag === 0 ? 'u planiranom roku' : C.nRadnih(Math.abs(s.finishLag)) + (s.finishLag < 0 ? ' prije plana' : ' nakon plana')));
+    if (C.faze(p).length) return 'sve faze su gotove';
+    if (s.ev) return 'zadnji upisani sati ' + C.fmt(s.ev.last);
+    return s.hasDates ? 'planirani termin je prošao' : '';
+  }
+  function cardDone(p, s, due) {
+    return '<article class="r8-pc d"' + openAttrs(p) + '>' +
+      '<div class="r8-pc-title">' + titleHTML(p) + '</div>' +
+      '<div class="r8-pc-foot"><span class="r8-pc-date">' + (s.hasDates ? termTxt(p, s) : '') + '</span><span class="r8-pc-chips">' + (due ? '<span class="r8-chip info">za naplatu</span>' : '') + '<span class="r8-chip mute">završeno</span></span></div>' +
+      '<div class="r8-pc-sub">' + doneSub(p, s) + '</div></article>';
+  }
+  function cardQueued(p) {
+    return '<article class="r8-pc qd"' + openAttrs(p) + '>' +
+      '<div class="r8-pc-title">' + titleHTML(p) + '</div>' +
+      '<div class="r8-pc-chips">' + (p.confirmed === false ? '<span class="r8-chip out">okvirno</span>' : '') + '<span class="r8-chip q">čeka termin</span></div></article>';
+  }
+  function attentionHTML(at) {
+    const sum = '<button type="button" class="r8-att-sum" data-r8="summary" title="Kratak pregled stanja koji se može poslati kao poruka">Sažetak za poruku</button>';
+    return '<section class="r8-att" aria-label="Traži pažnju"><div class="r8-as-title"><span>Traži pažnju' + (at.length ? '<span class="r8-att-n">' + at.length + '</span>' : '') + '</span></div>' +
+      (at.length ? at.map(function (a) {
+        return '<button type="button" class="r8-att-item l' + a.lvl + '" data-r8-open="' + a.id + '"' + (a.kind === 'naplata' ? ' data-r8-focus="naplata"' : '') + '><span class="r8-att-dot"></span><span class="r8-att-txt"><strong>' + h(a.name || '') + '</strong>' + h(a.text) + (isAdmin && a.savjet ? ' ' + h(a.savjet) : '') + '</span></button>';
+      }).join('') : '<div class="r8-as-empty">Nema stavki koje traže pažnju.</div>') + sum + '</section>';
+  }
+  function renderList() {
+    const refYear = +T.slice(0, 4), dueIds = {}, L = rows();
+    const at = C.attention(L, T, ev);
+    at.forEach(function (a) { if (a.kind === 'naplata') dueIds[a.id] = 1; });
+    const rs = L.map(function (p) { return { p: p, s: S(p) }; });
+    function byStart(a, b) { const x = a.s.start || '9', y = b.s.start || '9'; return x < y ? -1 : x > y ? 1 : 0; }
+    const active = rs.filter(function (r) { return r.s.status === 'active'; }).sort(byStart);
+    const upcoming = rs.filter(function (r) { return r.s.status === 'upcoming'; }).sort(byStart);
+    const queued = rs.filter(function (r) { return r.s.status === 'queued'; });
+    const doneKey = function (r) { return r.s.finished || (r.s.ev ? r.s.ev.last : '') || r.p.end || ''; };
+    const done = rs.filter(function (r) { return r.s.status === 'done'; }).sort(function (a, b) { const x = doneKey(a), y = doneKey(b); return x < y ? 1 : x > y ? -1 : 0; });
+    let body = '';
+    if (active.length) {
+      body += '<div class="r8-sec"><span>U tijeku</span><span class="n">' + active.length + '</span></div>' + active.map(function (r) { return cardActive(r.p, r.s, dueIds[r.p.id]); }).join('');
+    }
+    let lastMk = '';
+    upcoming.forEach(function (r) {
+      const mk = r.p.start.slice(0, 7);
+      if (mk !== lastMk) {
+        const y = +mk.slice(0, 4);
+        body += '<div class="r8-sec"><span>' + C.MONTHS[+mk.slice(5, 7) - 1] + (y !== refYear ? ' ' + y : '') + '</span></div>';
+        lastMk = mk;
+      }
+      body += cardUpcoming(r.p, r.s, dueIds[r.p.id]);
+    });
+    if (!active.length && !upcoming.length) {
+      body += '<div class="r8-empty">' + (queued.length ? 'Nema projekata s terminom.' + (isAdmin ? ' Dodijeli termin projektu s liste „Za ubaciti” ili dodaj novi.' : '') : L.length ? 'Nema tekućih ni nadolazećih projekata.' : (isAdmin ? 'Još nema planiranih projekata. Klikni „Dodaj projekt” za prvi unos.' : 'Još nema planiranih projekata.')) + '</div>';
+    }
+    if (done.length) {
+      body += '<button type="button" class="r8-done-toggle" data-r8="toggle-done" aria-expanded="' + (ui.showDone ? 'true' : 'false') + '">' + (ui.showDone ? IC.up : IC.down) + 'Završeni projekti (' + done.length + ')</button>';
+      if (ui.showDone) body += done.map(function (r) { return cardDone(r.p, r.s, dueIds[r.p.id]); }).join('');
+    }
+    const ends = active.filter(function (r) { return r.s.hasDates; }).map(function (r) {
+      const est = r.s.work !== null && (r.s.flag === 'behind' || r.s.flag === 'overdue' || r.s.flag === 'notstarted');
+      return { d: est ? r.s.projEnd : (r.s.overdue ? '' : r.p.end), name: r.p.project, est: est };
+    }).filter(function (e) { return e.d; }).sort(function (a, b) { return a.d < b.d ? -1 : a.d > b.d ? 1 : 0; });
+    const endsHTML = ends.length ? '<div class="r8-as-ends"><div class="r8-as-ends-t">Projekti u tijeku završavaju</div>' + ends.map(function (e) {
+      return '<div class="r8-ae-row"><span class="mono">' + C.fmtNear(e.d, T) + '</span><span>' + h(e.name || '') + (e.est ? ' <i>procjena</i>' : '') + '</span></div>';
+    }).join('') + '</div>' : '';
+    const showQ = queued.length > 0 || isAdmin;
+    const aside = '<aside class="r8-lv-aside">' +
+      (showQ || endsHTML ? '<div class="r8-as-card"><div class="r8-as-title"><span>Za ubaciti</span>' + (isAdmin ? '<button type="button" class="r8-as-add" data-r8="add-queued" title="Dodaj projekt bez termina" aria-label="Dodaj projekt bez termina">' + IC.plus + '</button>' : '') + '</div>' +
+        (queued.length ? queued.map(function (r) { return cardQueued(r.p); }).join('') : '<div class="r8-as-empty">Nema projekata na čekanju.</div>') +
+        '<div class="r8-as-hint">Projekti bez datuma. Ubacuju se kad se otvori rupa u rasporedu.</div>' + endsHTML + '</div>' : '') +
+      (L.length ? attentionHTML(at) : '') + '</aside>';
+    $('#r8-view').innerHTML = '<div class="r8-lv"><div class="r8-lv-main">' + body + '</div>' + aside + '</div>';
+  }
+
+  /* ---------- prikaz: vremenska crta ---------- */
+  function keepScroll() { const prev = $('.r8-tl-scroll', panel()); if (prev && ui.tlScroll !== null) ui.tlScroll = prev.scrollLeft; }
+  function renderTimeline() {
+    const view = $('#r8-view'), L = rows();
+    const all = L.map(function (p) { return { p: p, s: S(p), sp: C.span(p, T, ev(p)) }; }).filter(function (r) { return r.sp; });
+    const rs = all.filter(function (r) { return ui.tlDone || r.s.status !== 'done'; });
+    rs.sort(function (a, b) { return a.sp.a < b.sp.a ? -1 : a.sp.a > b.sp.a ? 1 : 0; });
+    const live = all.filter(function (r) { return r.s.status !== 'done'; }).map(function (r) { return r.sp; });
+    const noDate = L.filter(function (p) { return !C.isISO(p.start) || !C.isISO(p.end); });
+    const doneN = all.length - live.length;
+    const ima = function (fn) { return rs.some(fn); };
+    const legend = (ima(function (r) { return r.s.work !== null && r.s.status !== 'done'; }) ? '<span><i class="r8-lg-done"></i>odrađeno</span>' : '') +
+      '<span><i class="r8-lg-plan"></i>planirano</span>' +
+      (ima(function (r) { return r.s.work === null && r.s.status === 'active'; }) ? '<span><i class="r8-lg-time"></i>proteklo, bez faza</span>' : '') +
+      (ima(function (r) { return r.p.confirmed === false && r.s.status !== 'done'; }) ? '<span><i class="r8-lg-okv"></i>okvirno</span>' : '') +
+      (ima(function (r) { return r.s.status === 'active' && r.s.overdue > 0; }) ? '<span><i class="r8-lg-late"></i>rok prošao</span>' : '') +
+      (ima(function (r) { return r.s.status === 'active' && r.s.projEnd && r.s.projEnd > r.p.end && r.s.projEnd > T; }) ? '<span><i class="r8-lg-proj"></i>procjena</span>' : '') +
+      (ima(function (r) { return r.s.status === 'done'; }) ? '<span><i class="r8-lg-fin"></i>završeno</span>' : '');
+    const tools = '<div class="r8-tl-tools"><div class="r8-tl-tools-l"><div class="toggle" role="group" aria-label="Raspon prikaza">' + ZOOMS.map(function (z, i) { return '<button type="button" data-r8="zoom" data-z="' + i + '" class="' + (i === ui.zoom ? 'active' : '') + '">' + z.k + '</button>'; }).join('') + '</div>' +
+      '<button type="button" class="btn btn-sm" data-r8="tl-today">Danas</button>' +
+      (doneN ? '<button type="button" class="btn btn-sm" data-r8="tl-done" aria-pressed="' + (ui.tlDone ? 'true' : 'false') + '">' + (ui.tlDone ? 'Sakrij završene' : 'Prikaži završene (' + doneN + ')') + '</button>' : '') + '</div>' +
+      '<div class="r8-tl-legend top">' + legend + '</div></div>';
+    const foot = '<div class="r8-tl-legend bottom">' + legend + '</div>' + (noDate.length ? '<div class="r8-tl-foot"><span>Bez termina:</span>' + noDate.map(function (p) { return '<button type="button" class="r8-tl-q" data-r8-open="' + p.id + '">' + h(p.project || '') + '</button>'; }).join('') + '</div>' : '');
+    if (!rs.length) {
+      view.innerHTML = '<div class="r8-tl">' + tools + '<div class="r8-empty">Nema projekata s terminom za prikaz na vremenskoj crti.</div>' + foot + '</div>';
+      return;
+    }
+    view.innerHTML = '<div class="r8-tl">' + tools + '<div class="r8-tl-frame"><div class="r8-tl-left"><div class="r8-tl-lh">Projekt</div>' +
+      rs.map(function (r) {
+        const p = r.p, s = r.s;
+        let sub;
+        if (s.status === 'done') sub = 'završeno' + (s.finished ? ' ' + C.fmtShort(s.finished) : '');
+        else if (s.status === 'upcoming') sub = 'od ' + C.fmtNear(p.start, T);
+        else if (s.work === null) sub = s.overdue ? 'rok prošao' : 'do ' + C.fmtShort(p.end);
+        else sub = Math.round(s.work * 100) + ' % · do ' + C.fmtShort(s.projEnd && s.projEnd > p.end ? s.projEnd : p.end);
+        return '<button type="button" class="r8-tl-lrow" data-r8-open="' + p.id + '"><span class="r8-tl-lname">' + h(p.project || '') + '</span><span class="r8-tl-lsub">' + sub + '</span></button>';
+      }).join('') + '<div class="r8-tl-lload" title="Najviše projekata koji teku istovremeno">Istovremeno</div></div><div class="r8-tl-scroll"><div class="r8-tl-canvas"></div></div></div>' + foot + '</div>' +
+      '<p class="r8-tl-note">Red „Istovremeno” pokazuje koliko projekata najviše teče u isto vrijeme u tom tjednu ili mjesecu. Traka projekta počinje prvim danom s upisanim satima, ako ih ima.</p>';
+
+    const scroll = $('.r8-tl-scroll', view), canvas = $('.r8-tl-canvas', view), vw = scroll.clientWidth || 600;
+    if (ui.zoom < 0) { ui.zoom = vw < 520 ? 1 : 2; $all('.r8-tl-tools .toggle button', view).forEach(function (b, i) { b.classList.toggle('active', i === ui.zoom); }); }
+    const ppd = Math.max(vw / ZOOMS[ui.zoom].d, 0.6);
+    let a = C.addDays(T, -7), b = C.addDays(T, 45);
+    rs.forEach(function (r) { if (r.sp.a < a) a = r.sp.a; if (r.sp.b > b) b = r.sp.b; if (r.p.end > b) b = r.p.end; });
+    a = C.mondayOf(C.addDays(a, -7)); b = C.addDays(C.mondayOf(C.addDays(b, 14)), 6);
+    let total = Math.max(C.diffDays(a, b) + 1, Math.ceil(vw / ppd));
+    total = Math.ceil(total / 7) * 7; b = C.addDays(a, total - 1);
+    const W = Math.round(total * ppd), weekPx = ppd * 7;
+    function x(iso) { return C.diffDays(a, iso) * ppd; }
+    let out = '', gl = '', d, yy, mm, first, next, left, width, label, g, c;
+
+    /* mjeseci */
+    out += '<div class="r8-tl-head">';
+    yy = +a.slice(0, 4); mm = +a.slice(5, 7);
+    for (g = 0; g < 120; g++) {
+      first = yy + '-' + C.pad(mm) + '-01'; next = (mm === 12 ? (yy + 1) + '-01-01' : yy + '-' + C.pad(mm + 1) + '-01');
+      if (first > b) break;
+      left = Math.max(0, x(first)); width = Math.min(W, x(next)) - left;
+      label = width >= 104 ? C.MONTHS[mm - 1] + ' ' + yy : width >= 46 ? C.MONTHS[mm - 1].slice(0, 3) + ' ' + String(yy).slice(2) : width >= 26 ? C.MONTHS[mm - 1].slice(0, 3) : '';
+      out += '<div class="r8-tl-m" style="left:' + left.toFixed(1) + 'px;width:' + width.toFixed(1) + 'px">' + label + '</div>';
+      if (first > a) gl += '<div class="r8-tl-gl m" style="left:' + x(first).toFixed(1) + 'px"></div>';
+      mm++; if (mm > 12) { mm = 1; yy++; }
+    }
+    /* tjedni */
+    for (d = a; d <= b; d = C.addDays(d, 7)) {
+      const lblW = weekPx >= 46 ? 40 : 18, near = x(d) < x(T) + ppd / 2 + 26 && x(d) + lblW > x(T) + ppd / 2 - 26;
+      if (weekPx >= 22) out += '<div class="r8-tl-w" style="left:' + x(d).toFixed(1) + 'px;width:' + weekPx.toFixed(1) + 'px">' + (near ? '' : weekPx >= 46 ? C.fmtShort(d) : +d.slice(8, 10)) + '</div>';
+      if (weekPx >= 12 && d > a && d.slice(8, 10) !== '01') gl += '<div class="r8-tl-gl" style="left:' + x(d).toFixed(1) + 'px"></div>';
+    }
+    out += '</div>' + gl;
+
+    /* redovi */
+    rs.forEach(function (r) {
+      const p = r.p, s = r.s, a0 = r.sp.a, e0 = s.status === 'done' ? r.sp.b : (p.end < a0 ? a0 : p.end);
+      const x0 = x(a0), w = (C.diffDays(a0, e0) + 1) * ppd;
+      let segs = '', cls = 'r8-tl-bar', extra = '';
+      if (s.status === 'done') cls += ' fin';
+      else if (p.confirmed === false) cls += ' okv';
+      if (C.fazeDated(p) && s.status !== 'done') {
+        C.faze(p).forEach(function (f) {
+          const l = x(f.planOd) - x0, sw = Math.max(3, (C.diffDays(f.planOd, f.planDo) + 1) * ppd - 1.5);
+          segs += '<div class="r8-tl-seg" style="left:' + l.toFixed(1) + 'px;width:' + sw.toFixed(1) + 'px" title="' + h(f.naziv) + ' · ' + C.fmtRangeShort(f.planOd, f.planDo) + ' · ' + C.pct(f) + ' %"><i style="width:' + C.pct(f) + '%"></i></div>';
+        });
+      } else {
+        const fill = s.status === 'done' ? 1 : s.work === null ? (s.status === 'active' ? (s.ev || s.overdue ? 1 : s.timePct) : 0) : s.work;
+        if (s.work === null) cls += ' nof';
+        segs = '<div class="r8-tl-seg" style="left:0;width:' + Math.max(4, w - 1).toFixed(1) + 'px"><i style="width:' + Math.round(fill * 100) + '%"></i></div>';
+      }
+      if (s.status === 'active' && T > e0) {
+        const l1 = x(C.addDays(e0, 1)), w1 = x(C.addDays(T, 1)) - l1;
+        extra += '<div class="r8-tl-late" style="left:' + l1.toFixed(1) + 'px;width:' + Math.max(3, w1).toFixed(1) + 'px" title="Planirani rok je prošao ' + C.prijeDana(s.overdue) + '"></div>';
+      }
+      if (s.status === 'active' && s.projEnd && s.projEnd > e0 && s.projEnd > T) {
+        const from = C.addDays(T > e0 ? T : e0, 1), l2 = x(from), w2 = x(C.addDays(s.projEnd, 1)) - l2;
+        if (w2 > 1) extra += '<div class="r8-tl-proj" style="left:' + l2.toFixed(1) + 'px;width:' + w2.toFixed(1) + 'px" title="Procjena završetka ' + C.fmt(s.projEnd) + '"></div>';
+      }
+      out += '<div class="r8-tl-row" data-r8-open="' + p.id + '" title="' + h(p.project || '') + ' · ' + termTxt(p, s) + '"><div class="' + cls + '" style="left:' + x0.toFixed(1) + 'px;width:' + w.toFixed(1) + 'px">' + segs + '</div>' + extra + '</div>';
+    });
+
+    /* istovremeno */
+    out += '<div class="r8-tl-load">';
+    if (weekPx >= 20) {
+      for (d = a; d <= b; d = C.addDays(d, 7)) {
+        c = C.concurrency(live, d, C.addDays(d, 6));
+        if (c) out += '<div class="r8-tl-lc c' + Math.min(c, 4) + '" style="left:' + (x(d) + 1.5).toFixed(1) + 'px;width:' + (weekPx - 3).toFixed(1) + 'px" title="Tjedan od ' + C.fmt(d) + ': najviše ' + c + ' istovremeno">' + c + '</div>';
+      }
+    } else {
+      yy = +a.slice(0, 4); mm = +a.slice(5, 7);
+      for (g = 0; g < 120; g++) {
+        first = yy + '-' + C.pad(mm) + '-01'; next = (mm === 12 ? (yy + 1) + '-01-01' : yy + '-' + C.pad(mm + 1) + '-01');
+        if (first > b) break;
+        const ua = first < a ? a : first;
+        let ub = C.addDays(next, -1); if (ub > b) ub = b;
+        c = C.concurrency(live, ua, ub); left = x(ua); width = x(C.addDays(ub, 1)) - left;
+        if (c && width > 6) out += '<div class="r8-tl-lc c' + Math.min(c, 4) + '" style="left:' + (left + 1.5).toFixed(1) + 'px;width:' + (width - 3).toFixed(1) + 'px" title="' + C.MONTHS[mm - 1] + ' ' + yy + ': najviše ' + c + ' istovremeno">' + (width >= 16 ? c : '') + '</div>';
+        mm++; if (mm > 12) { mm = 1; yy++; }
+      }
+    }
+    out += '</div>';
+    out += '<div class="r8-tl-today" style="left:' + (x(T) + ppd / 2).toFixed(1) + 'px"><b>danas</b></div>';
+    canvas.style.width = W + 'px';
+    canvas.innerHTML = out;
+    scroll.scrollLeft = ui.tlScroll === null ? Math.max(0, x(T) - vw * 0.2) : ui.tlScroll;
+    ui.tlScroll = scroll.scrollLeft;
+  }
+  function renderView() { if (ui.view === 'crta') renderTimeline(); else renderList(); }
+
+  /* ---------- detalj projekta ---------- */
+  function kpiCell(k, b, i, cls) { return '<div' + (cls ? ' class="' + cls + '"' : '') + '><span class="k">' + k + '</span><b>' + b + '</b>' + (i ? '<i>' + i + '</i>' : '') + '</div>'; }
+  function relPlan(n) { return n === 0 ? 'u planiranom roku' : C.nRadnih(Math.abs(n)) + (n > 0 ? ' nakon plana' : ' prije plana'); }
+  function pocelo(p) { const s = S(p); return !!(s.ev || (C.isISO(p.start) && p.start < T)); }
+  function evHTML(p, s) {
+    const e = ev(p), has = e.days > 0;
+    if (!has && !e.ranije && (s.status === 'upcoming' || s.status === 'queued')) return '';
+    let out = '<div class="r8-ev"><div class="r8-ev-t">Evidencija sati</div>';
+    if (has) {
+      out += '<div class="r8-ev-b"><b>' + C.nDana(e.days) + ' rada</b><span>·</span><b>' + C.fmtBroj(e.hours) + ' h</b></div>' +
+        '<div class="r8-ev-s">prvi unos ' + C.fmt(e.first) + ' · zadnji ' + C.fmt(e.last) + (s.status === 'active' ? ' (' + C.prijeDana(e.ago) + ')' : '') + '</div>';
+      if (e.povezano) out += '<div class="r8-ev-s">Sati se vode pod nazivom „' + h(e.naziv) + '”.</div>';
+    } else {
+      out += '<div class="r8-ev-s">Pod nazivom „' + h(e.naziv) + '” nema upisanih sati' + (e.ranije ? ' za ovaj termin' : '') + '.</div>';
+    }
+    if (e.ranije) out += '<div class="r8-ev-s">Raniji sati pod istim nazivom (' + C.fmtRange(e.ranije.first, e.ranije.last) + ', ' + C.nDana(e.ranije.days) + ') vode se kao zaseban posao.</div>';
+    if (!has && isAdmin) out += '<button type="button" class="btn btn-sm" data-r8="edit-project" data-focus="sati">Poveži s nazivom iz Evidencije sati</button>';
+    return out + '</div>';
+  }
+  function stanjeHTML(p, s) {
+    const termBtn = isAdmin ? '<button type="button" class="btn btn-sm" data-r8="edit-project">' + IC.cal + 'Dodijeli termin</button>' : '';
+    if (s.status === 'queued') {
+      return '<section class="r8-blk"><p class="r8-st-msg">Projekt još nema termin. Stoji na listi „Za ubaciti”' + (isAdmin ? ' dok mu ne dodijeliš početak i kraj.' : '.') + '</p>' + termBtn + evHTML(p, s) + '</section>';
+    }
+    const w = s.work, pct = w === null ? null : Math.round(w * 100), cells = [];
+    let top = '', hint = '';
+    if (pct !== null && s.status !== 'upcoming') {
+      const bar = barHTML(p, s, true);
+      top = '<div class="r8-st-top"><div class="r8-st-pct">' + pct + '<span>%</span></div><div class="r8-st-cap">odrađeno<br><span>po udjelima faza</span></div><div class="r8-st-chips">' + (s.status === 'active' && s.hasDates ? flagChip(s) : '') + '</div></div>' +
+        '<div class="r8-st-bar' + (bar.indexOf('r8-ptick') < 0 ? ' notick' : '') + '">' + bar + '</div>';
+    }
+    if (!s.hasDates) {
+      return '<section class="r8-blk">' + top + '<p class="r8-st-msg">Projekt nema termin, pa nema usporedbe s planom.</p>' + termBtn + evHTML(p, s) + '</section>';
+    }
+    const izSati = s.startSrc === 'sati', pomak = s.start && s.start !== p.start;
+    if (s.status === 'upcoming') {
+      cells.push(kpiCell('Početak', C.fmt(p.start), C.zaDana(s.startsIn)));
+      cells.push(kpiCell('Kraj', C.fmt(p.end), ''));
+      cells.push(kpiCell('Trajanje', s.N, C.plural(s.N, 'radni dan', 'radna dana', 'radnih dana') + ', bez blagdana'));
+      cells.push(kpiCell('Status', p.confirmed === false ? 'okvirno' : 'potvrđeno', fazaCountTxt(p) || 'faze nisu postavljene'));
+    } else if (s.status === 'done') {
+      cells.push(kpiCell('Termin', termTxt(p, s), C.nRadnih(s.N) + ' po planu'));
+      if (s.finished) cells.push(kpiCell('Završeno', C.fmt(s.finished), s.finishLag === null ? '' : relPlan(s.finishLag), s.finishLag === null ? '' : s.finishLag > 0 ? 'warn' : 'good'));
+      else if (C.faze(p).length) cells.push(kpiCell('Završeno', 'sve faze', 'bez upisanog datuma'));
+      else if (s.ev) cells.push(kpiCell('Zadnji upisani sati', C.fmt(s.ev.last), 'projekt nema faze'));
+      else cells.push(kpiCell('Planirani kraj', C.fmt(p.end), 'termin je prošao'));
+    } else if (w !== null) {
+      cells.push(kpiCell('Termin', termTxt(p, s), izSati ? 'početak po upisanim satima' + (pomak ? ' · plan ' + C.fmtShort(p.start) : '') : C.nRadnih(s.N)));
+      cells.push(kpiCell('Prošlo', s.elapsed + ' od ' + s.N, 'radnih dana po planu'));
+      cells.push(kpiCell('Plan do danas', Math.round(s.plan * 100) + ' %', 'odrađeno ' + pct + ' %'));
+      cells.push(kpiCell('Procjena završetka', C.fmt(s.projEnd), relPlan(s.lag), s.flag === 'overdue' ? 'bad' : (s.flag === 'behind' || s.flag === 'notstarted') ? 'warn' : s.flag === 'ahead' ? 'good' : ''));
+      hint = '<p class="r8-hint">Procjena uzima preostali posao po udjelima faza i ' + (s.tempo === 'stvarni' ? 'dosadašnji tempo, jer je sporiji od planiranog' : 'planirani tempo') + '. Radni dani su ponedjeljak–petak, bez blagdana.</p>';
+    } else {
+      cells.push(kpiCell('Početak', C.fmt(s.start), izSati ? 'prvi upisani sati' + (pomak ? ' · plan ' + C.fmtShort(p.start) : '') : 'po planu'));
+      cells.push(kpiCell('Planirani kraj', C.fmt(p.end), s.overdue ? 'prošao ' + C.prijeDana(s.overdue) : C.zaDana(C.diffDays(T, p.end)), s.overdue ? 'bad' : ''));
+      cells.push(kpiCell('Trajanje po planu', s.N, C.plural(s.N, 'radni dan', 'radna dana', 'radnih dana') + ', bez blagdana'));
+      cells.push(kpiCell('Prošlo', s.elapsed + ' od ' + s.N, 'radnih dana po planu'));
+      hint = '<p class="r8-hint">Faze nisu postavljene, pa se prati samo termin.</p>';
+    }
+    return '<section class="r8-blk">' + top + '<div class="r8-kpi">' + cells.join('') + '</div>' + hint + evHTML(p, s) + '</section>';
+  }
+  function fazeOutside(p) {
+    if (!C.isISO(p.start) || !C.isISO(p.end)) return false;
+    const a = S(p).start && S(p).start < p.start ? S(p).start : p.start;
+    return C.faze(p).some(function (f) {
+      return (C.isISO(f.planOd) && (f.planOd < a || f.planOd > p.end)) || (C.isISO(f.planDo) && (f.planDo < a || f.planDo > p.end));
+    });
+  }
+  function fazaRow(f, i) {
+    const v = C.pct(f), open = isAdmin && ui.fazaOpen === f.id, late = C.isISO(f.planDo) && f.planDo < T && v < 100;
+    const state = v === 100 ? 'gotovo' + (C.isISO(f.gotovo) ? ' ' + C.fmtShort(f.gotovo) : '') : v > 0 ? v + ' %' : late ? 'kasni' : '';
+    const plan = C.fmtRangeShort(f.planOd, f.planDo);
+    const sub = plan ? '<span class="r8-fr-plan mono">plan ' + plan + (state ? '<span class="r8-fr-st-m"> · ' + state + '</span>' : '') + '</span>' : state ? '<span class="r8-fr-plan mono only-m"><span class="r8-fr-st-m">' + state + '</span></span>' : '';
+    const inner = '<span class="r8-fr-ring">' + ring(v) + '</span><span class="r8-fr-txt"><span class="r8-fr-name"><span class="r8-fr-no mono">' + (i + 1) + '</span>' + h(f.naziv || '') + '</span>' + sub + '</span><span class="r8-fr-state mono">' + state + '</span>';
+    const cls = 'r8-fr' + (open ? ' open' : '') + (v === 100 ? ' is-done' : late ? ' is-late' : '');
+    if (!isAdmin) return '<div class="' + cls + '"><div class="r8-fr-main ro">' + inner + '</div></div>';
+    let pn = '';
+    if (open) {
+      pn = '<div class="r8-fr-panel"><div class="r8-fr-q">Koliko je odrađeno?</div><div class="r8-steps" role="group" aria-label="Postotak odrađenog">' +
+        [0, 25, 50, 75, 100].map(function (x) {
+          return '<button type="button" class="' + (v === x ? (x === 0 ? 'on zero' : 'on') : x < v ? 'under' : '') + '" data-r8="faza-pct" data-fid="' + f.id + '" data-v="' + x + '" aria-pressed="' + (v === x ? 'true' : 'false') + '">' + x + ' %</button>';
+        }).join('') + '</div><div class="r8-fr-dates">' +
+        dateField('Plan od', f.planOd, { act: 'faza-date', fid: f.id, k: 'planOd', clear: 1 }) +
+        dateField('Plan do', f.planDo, { act: 'faza-date', fid: f.id, k: 'planDo', clear: 1, min: f.planOd }) +
+        (v > 0 ? dateField('Počelo', f.poceto, { act: 'faza-date', fid: f.id, k: 'poceto', clear: 1 }) : '') +
+        (v === 100 ? dateField('Završeno', f.gotovo, { act: 'faza-date', fid: f.id, k: 'gotovo', clear: 1, min: f.poceto }) : '') +
+        '</div>' + (late ? '<div class="r8-fr-late">Po planu je trebala završiti ' + C.fmt(f.planDo) + ' (' + C.prijeDana(C.diffDays(f.planDo, T)) + ').</div>' : '') + '</div>';
+    }
+    return '<div class="' + cls + '"><button type="button" class="r8-fr-main" data-r8="faza-toggle" data-fid="' + f.id + '" aria-expanded="' + (open ? 'true' : 'false') + '">' + inner + '<span class="r8-fr-chev">' + IC.down + '</span></button>' + pn + '</div>';
+  }
+  function sumTxt(p) {
+    let sum = 0; C.faze(p).forEach(function (f) { sum += C.udio(f); });
+    return { sum: sum, txt: 'Ukupno ' + sum + ' %' + (sum === 100 ? '' : ' (računa se razmjerno)') };
+  }
+  function tplButtons() {
+    return '<button type="button" class="btn btn-sm" data-r8="tpl" data-tpl="fasada">Fasada · 6 faza</button><button type="button" class="btn btn-sm" data-r8="tpl" data-tpl="unutra">Unutrašnji radovi · 4 faze</button>';
+  }
+  function fazeEditHTML(p) {
+    const fz = C.faze(p), st = sumTxt(p);
+    return '<div class="r8-fe">' + (fz.length ? '<div class="r8-fe-head"><span>Naziv faze</span><span>Udio u poslu</span></div>' : '') +
+      (fz.map(function (f, i) {
+        return '<div class="r8-fe-row"><div class="r8-fe-move"><button type="button" data-r8="faza-up" data-fid="' + f.id + '"' + (i === 0 ? ' disabled' : '') + ' aria-label="Pomakni fazu gore">' + IC.up + '</button><button type="button" data-r8="faza-down" data-fid="' + f.id + '"' + (i === fz.length - 1 ? ' disabled' : '') + ' aria-label="Pomakni fazu dolje">' + IC.down + '</button></div>' +
+          '<input class="input r8-fe-name" id="r8fn-' + f.id + '" value="' + h(f.naziv || '') + '" maxlength="60" data-r8c="faza-name" data-fid="' + f.id + '" aria-label="Naziv faze ' + (i + 1) + '" autocomplete="off">' +
+          '<div class="r8-fe-udio"><span class="r8-fe-ul">udio</span><input class="input" id="r8fu-' + f.id + '" type="text" inputmode="numeric" value="' + C.udio(f) + '" maxlength="3" data-r8c="faza-udio" data-fid="' + f.id + '" aria-label="Udio faze ' + (i + 1) + ' u postocima" autocomplete="off"><span>%</span></div>' +
+          '<button type="button" class="r8-fe-del" data-r8="faza-del" data-fid="' + f.id + '" aria-label="Ukloni fazu">' + IC.trash + '</button></div>';
+      }).join('') || '<div class="r8-fe-empty">Projekt još nema faza. Dodaj vlastitu ili kreni od predloška.</div>') +
+      '<div class="r8-fe-foot"><button type="button" class="btn btn-sm" data-r8="faza-add">' + IC.plus + 'Dodaj fazu</button>' +
+      (fz.length ? '<button type="button" class="btn btn-sm" data-r8="faza-norm" id="r8-fe-norm"' + (st.sum === 100 ? ' hidden' : '') + '>Poravnaj na 100 %</button><span class="r8-fe-sum mono' + (st.sum === 100 ? '' : ' off') + '" id="r8-fe-sum">' + st.txt + '</span>' : '') + '</div>' +
+      '<div class="r8-fe-tpl"><span>Postavi iz predloška:</span>' + tplButtons() + '</div>' +
+      '<p class="r8-hint">Udio je dio ukupnog posla koji otpada na fazu; po njemu se računa postotak odrađenog. Udjeli predloška Fasada dolaze iz praćenja sati po fazama na projektu STO Kukuljanovo (10/2026), a udio za Ostalo je pretpostavka. Udjeli za unutrašnje radove su početna procjena.</p></div>';
+  }
+  function fazeHTML(p) {
+    const fz = C.faze(p), dated = C.isISO(p.start) && C.isISO(p.end);
+    const head = '<div class="r8-blk-head"><h3>Faze</h3>' + (isAdmin ? '<div class="r8-blk-actions">' +
+      (!ui.edit && fz.length && dated ? '<button type="button" class="btn btn-sm" data-r8="faze-dist" title="Rasporedi planirane termine faza kroz termin projekta, razmjerno udjelima">' + IC.cal + 'Rasporedi termine</button>' : '') +
+      (fz.length || ui.edit ? '<button type="button" class="btn btn-sm' + (ui.edit ? ' btn-primary' : '') + '" data-r8="faze-edit">' + (ui.edit ? IC.check + 'Zatvori uređivanje' : IC.edit + 'Uredi faze') + '</button>' : '') + '</div>' : '') + '</div>';
+    if (isAdmin && ui.edit) return '<section class="r8-blk" id="r8-blk-faze">' + head + fazeEditHTML(p) + '</section>';
+    if (!fz.length) {
+      return '<section class="r8-blk" id="r8-blk-faze">' + head + (isAdmin
+        ? '<p class="r8-st-msg">Ovaj projekt još nema faza. Kreni od predloška ili složi vlastite.</p><div class="r8-blk-actions">' + tplButtons() + '<button type="button" class="btn btn-sm" data-r8="faze-edit">' + IC.edit + 'Vlastite faze</button></div>'
+        : '<p class="r8-st-msg muted">Faze još nisu postavljene.</p>') + '</section>';
+    }
+    const brzo = isAdmin && !C.anyStarted(p) && pocelo(p)
+      ? '<div class="r8-fz-brzo"><span>Radovi su već počeli, a faze su na nuli.</span><button type="button" class="btn btn-sm btn-primary" data-r8="stanje">Upiši dokle je posao stigao</button></div>' : '';
+    return '<section class="r8-blk" id="r8-blk-faze">' + head + brzo + '<div class="r8-fz">' + fz.map(function (f, i) { return fazaRow(f, i); }).join('') + '</div>' +
+      (isAdmin && fazeOutside(p) ? '<div class="r8-fz-warn">Termini nekih faza izlaze iz termina projekta (' + termTxt(p, S(p)) + '). Ispravi ih ručno ili klikni „Rasporedi termine”.</div>' : '') + '</section>';
+  }
+  function obrokRow(p, o) {
+    const st = C.obrokState(p, o, T, ev(p)), open = isAdmin && ui.obrokOpen === o.id, av = o.uvjet === 'start';
+    let chip, pn = '';
+    if (st.state === 'rijeseno') chip = '<span class="r8-chip ok">' + (av ? 'uplaćeno' : 'račun izdan') + (C.isISO(o.rijesenoDatum) ? ' ' + C.fmtShort(o.rijesenoDatum) : '') + '</span>';
+    else if (st.state === 'dospjelo') chip = '<span class="r8-chip info">' + (av ? 'čeka uplatu' : 'za fakturirati') + '</span>';
+    else chip = '<span class="r8-chip mute">čeka</span>';
+    const inner = '<span class="r8-or-dot"></span><span class="r8-or-txt"><span class="r8-or-name">' + h(o.naziv || '') + '<span class="mono">' + C.fmtPct(Number(o.pct) || 0) + '</span></span><span class="r8-or-when">' + h(st.when) + '</span></span>';
+    if (!isAdmin) return '<div class="r8-or ' + st.state + '"><div class="r8-or-line"><div class="r8-or-main ro">' + inner + '</div>' + chip + '</div></div>';
+    if (open) {
+      const opts = '<option value="start"' + (o.uvjet === 'start' ? ' selected' : '') + '>Prije početka radova (avans)</option>' +
+        C.faze(p).map(function (f) { return '<option value="faza:' + f.id + '"' + (o.uvjet === 'faza' && o.fazaId === f.id ? ' selected' : '') + '>Po završetku faze: ' + h(C.kratko(f.naziv)) + '</option>'; }).join('') +
+        '<option value="kraj"' + (o.uvjet === 'kraj' || (o.uvjet === 'faza' && !findIn(p.faze, o.fazaId)) ? ' selected' : '') + '>Po završetku svih radova</option>';
+      pn = '<div class="r8-or-panel">' +
+        '<div class="field"><label class="field-label" for="r8on-' + o.id + '">Naziv</label><input class="input" id="r8on-' + o.id + '" value="' + h(o.naziv || '') + '" maxlength="40" data-r8c="obrok-naziv" data-oid="' + o.id + '" autocomplete="off"></div>' +
+        '<div class="field"><label class="field-label" for="r8op-' + o.id + '">Postotak</label><input class="input mono" id="r8op-' + o.id + '" value="' + String(Number(o.pct) || 0).replace('.', ',') + '" inputmode="decimal" maxlength="5" data-r8c="obrok-pct" data-oid="' + o.id + '" autocomplete="off"></div>' +
+        '<div class="field full"><label class="field-label" for="r8ou-' + o.id + '">Dospijeva</label><select class="select" id="r8ou-' + o.id + '" data-r8c="obrok-uvjet" data-oid="' + o.id + '">' + opts + '</select></div>' +
+        (o.rijeseno ? '<div class="full">' + dateField(av ? 'Datum uplate' : 'Datum računa', o.rijesenoDatum, { id: 'r8od-' + o.id, act: 'obrok-datum', oid: o.id, clear: 1 }) + '</div>' : '') +
+        '<div class="r8-or-acts"><button type="button" class="btn btn-sm" data-r8="' + (o.rijeseno ? 'obrok-otvori' : 'obrok-rijesi') + '" data-oid="' + o.id + '">' + (o.rijeseno ? 'Poništi oznaku' : IC.check + (av ? 'Uplata primljena' : 'Račun izdan')) + '</button>' +
+        '<button type="button" class="btn btn-sm btn-danger" data-r8="obrok-del" data-oid="' + o.id + '">' + IC.trash + 'Ukloni obrok</button></div></div>';
+    }
+    return '<div class="r8-or ' + st.state + (open ? ' open' : '') + '"><div class="r8-or-line"><button type="button" class="r8-or-main" data-r8="obrok-toggle" data-oid="' + o.id + '" aria-expanded="' + (open ? 'true' : 'false') + '">' + inner + '</button>' + chip + '</div>' + pn + '</div>';
+  }
+  function naplataHTML(p) {
+    const nb = Array.isArray(p.naplata) ? p.naplata : [];
+    if (!nb.length && !isAdmin) return '';
+    const head = '<div class="r8-blk-head"><h3>Naplata po fazama</h3>' + (isAdmin ? '<button type="button" class="btn btn-sm" data-r8="obrok-add">' + IC.plus + 'Dodaj obrok</button>' : '') + '</div>';
+    if (!nb.length) return '<section class="r8-blk" id="r8-blk-naplata">' + head + '<p class="r8-st-msg muted" style="margin-bottom:0">Nije postavljeno. Obrok može dospjeti prije početka radova (avans), po završetku odabrane faze ili po završetku svih radova. Upisuju se samo postoci, bez iznosa.</p></section>';
+    const s = C.naplataSum(p, T, ev(p)), tot = Math.max(s.total || 1, 100);
+    return '<section class="r8-blk" id="r8-blk-naplata">' + head + '<div class="r8-ob">' + nb.map(function (o) { return obrokRow(p, o); }).join('') + '</div>' +
+      '<div class="r8-ob-sum"><div class="r8-ob-bar" aria-hidden="true"><i class="b-rijeseno" style="width:' + (s.rijeseno / tot * 100) + '%"></i><i class="b-dospjelo" style="width:' + (s.dospjelo / tot * 100) + '%"></i></div>' +
+      '<div class="r8-ob-leg"><span title="Avans uplaćen ili račun izdan">Riješeno <b>' + C.fmtPct(s.rijeseno) + '</b></span><span>Za naplatu <b>' + C.fmtPct(s.dospjelo) + '</b></span><span>Čeka <b>' + C.fmtPct(s.ceka) + '</b></span>' +
+      (Math.abs(s.total - 100) > 0.05 ? '<span class="off">Obroci se zbrajaju na ' + C.fmtPct(s.total) + ', a trebaju na 100 %.</span>' : '') + '</div></div></section>';
+  }
+  function napomenaHTML(p) {
+    const txt = String(p.napomena || '');
+    if (isAdmin) return '<section class="r8-blk"><div class="r8-blk-head" style="margin-bottom:10px"><h3>Napomena</h3></div><textarea class="r8-ta" id="r8-napomena" data-r8c="napomena" maxlength="400" placeholder="Npr. što čekamo, tko je kontakt na gradilištu, zašto je pomaknuto" aria-label="Napomena uz projekt">' + h(txt) + '</textarea></section>';
+    return txt ? '<section class="r8-blk"><div class="r8-blk-head" style="margin-bottom:8px"><h3>Napomena</h3></div><p class="r8-st-msg" style="margin-bottom:0">' + h(txt) + '</p></section>' : '';
+  }
+  /* dok je detalj otvoren pozadina se ne pomiče; širina klizača se nadoknađuje da se stranica ne trzne */
+  function syncLock() {
+    const on = !!ui.openId, b = document.body;
+    if (on === b.classList.contains('r8-lock')) return;
+    if (on) {
+      const sw = window.innerWidth - document.documentElement.clientWidth;
+      b.classList.add('r8-lock');
+      if (sw > 0) b.style.paddingRight = sw + 'px';
+    } else { b.classList.remove('r8-lock'); b.style.paddingRight = ''; }
+  }
+  function renderSheet() {
+    const mt = mount('r8-sheet-mount'), p = cur();
+    if (!p) { mt.innerHTML = ''; ui.openId = null; syncLock(); return; }
+    const s = S(p), old = $('.r8-sheet-body', mt), top = old ? old.scrollTop : 0;
+    const chip = s.status === 'done' ? '<span class="r8-chip mute">završeno</span>' : s.status === 'queued' ? '<span class="r8-chip q">čeka termin</span>' : s.status === 'upcoming' ? '<span class="r8-chip mute">nadolazeći</span>' : '<span class="r8-chip solid">u tijeku</span>';
+    const canFinish = C.faze(p).length && !C.allDone(p);
+    mt.innerHTML = '<div class="r8-sheet-backdrop' + (ui.sheetIn ? ' in' : '') + '" data-r8="sheet-bg"><aside class="r8-sheet" role="dialog" aria-modal="true" aria-label="Projekt ' + h(p.project || '') + '">' +
+      '<header class="r8-sheet-head"><button type="button" class="btn-icon" data-r8="sheet-close" aria-label="Zatvori" id="r8-sheet-close">' + IC.close + '</button>' +
+      '<div class="r8-sheet-title"><div class="r8-sheet-name">' + h(p.project || '') + '</div><div class="r8-sheet-sub">' + (p.desc ? '<span>' + h(p.desc) + '</span>' : '') + chip + (p.confirmed === false ? '<span class="r8-chip out">okvirno</span>' : '') + '</div></div>' +
+      (isAdmin ? '<button type="button" class="btn btn-sm" data-r8="edit-project">' + IC.edit + 'Uredi</button>' : '') + '</header>' +
+      '<div class="r8-sheet-body">' + stanjeHTML(p, s) + fazeHTML(p) + naplataHTML(p) + napomenaHTML(p) +
+      (isAdmin ? '<div class="r8-danger">' + (canFinish ? '<button type="button" class="btn btn-sm" data-r8="all-done">' + IC.check + 'Označi sve faze gotovima</button>' : '<span></span>') + '<button type="button" class="btn btn-sm btn-danger" data-r8="del-project">' + IC.trash + 'Ukloni projekt</button></div>' : '') +
+      '</div></aside></div>';
+    ui.sheetIn = false;
+    const body = $('.r8-sheet-body', mt);
+    body.scrollTop = top;
+    if (ui.focus) {
+      const blk = document.getElementById('r8-blk-' + ui.focus); ui.focus = null;
+      if (blk) body.scrollTop = Math.max(0, blk.offsetTop - body.offsetTop - 8);
+    }
+    syncLock();
+  }
+  function render(keepFocus) {
+    prep();
+    bind();
+    const pn = panel(); if (!pn) return;
+    const fid = keepFocus && document.activeElement ? document.activeElement.id : '';
+    keepScroll();
+    if (ui.openId && !byId(ui.openId)) { ui.openId = null; ui.edit = false; }
+    pn.innerHTML = '<div class="r8">' + headHTML() + '<div class="r8-view" id="r8-view"></div></div>';
+    renderView();
+    renderSheet();
+    if (fid) { const el = document.getElementById(fid); if (el) { try { el.focus({ preventScroll: true }); } catch (e) { /* nije bitno */ } } }
+  }
+
+  /* ---------- otvaranje i zatvaranje detalja; tipka „natrag” na mobitelu zatvara detalj ---------- */
+  function histPush() { if (ui.hist) return; try { window.history.pushState({ r8: 1 }, ''); ui.hist = true; } catch (e) { /* bez povijesti i dalje radi */ } }
+  function openProject(id, focus) {
+    const p = byId(id); if (!p) return;
+    closePicker();
+    const c = C.current(p), st = S(p).status;
+    ui.openId = id; ui.edit = false; ui.obrokOpen = null; ui.sheetIn = true; ui.focus = focus || null;
+    ui.fazaOpen = c.active.length ? c.active[0].f.id : (st === 'active' && c.firstOpen > -1 && C.anyStarted(p) ? p.faze[c.firstOpen].id : null);
+    histPush();
+    renderSheet();
+    const x = $('#r8-sheet-close'); if (x && !isCoarse()) { try { x.focus({ preventScroll: true }); } catch (e) { /* nije bitno */ } }
+  }
+  function closeSheet(fromBack) {
+    closePicker();
+    ui.openId = null; ui.edit = false;
+    if (ui.hist) { ui.hist = false; if (!fromBack) { ui.back = true; try { window.history.back(); } catch (e) { ui.back = false; } } }
+    render();
+  }
+
+  /* ---------- prozor: novi projekt / uredi projekt ---------- */
+  function poznatiNazivi() {
+    const set = {};
+    Object.keys(ix).forEach(function (k) { set[ix[k].name] = 1; });
+    Object.keys(state.sto || {}).forEach(function (k) { (Array.isArray(state.sto[k]) ? state.sto[k] : []).forEach(function (x) { const n = x && x.project ? String(x.project).trim() : ''; if (n) set[n] = 1; }); });
+    rows().forEach(function (p) { const n = String(p.project || '').trim(); if (n) set[n] = 1; });
+    return Object.keys(set).sort(function (a, b) { return a.localeCompare(b, 'hr'); });
+  }
+  function projectModal(id, presetQueued, focus) {
+    const p = id ? byId(id) : null;
+    const it = p || { project: '', desc: '', start: '', end: '', confirmed: true };
+    const dated0 = C.isISO(it.start) && C.isISO(it.end);
+    let mode = (presetQueued || (p && !dated0)) ? 'queued' : 'dated', tpl = 'fasada', tplTouched = false;
+    const satiNames = Object.keys(ix).map(function (k) { return ix[k].name; }).sort(function (a, b) { return a.localeCompare(b, 'hr'); });
+    if (p && p.sati && satiNames.indexOf(p.sati) < 0) satiNames.unshift(p.sati);
+    const html = '<div class="modal-title">' + (p ? 'Uredi projekt' : 'Novi projekt') + '</div><div class="modal-sub">' + (p ? 'Naziv, opis i planirani termin radova' : 'Planirani termin i faze radova') + '</div><div class="r8-form">' +
+      '<div class="field full"><label class="field-label" for="r8-name">Naziv projekta</label><input class="input" id="r8-name" list="r8-names" value="' + h(it.project || '') + '" placeholder="Npr. Bivio" maxlength="80" autocomplete="off" data-autofocus><datalist id="r8-names">' + poznatiNazivi().map(function (n) { return '<option value="' + h(n) + '"></option>'; }).join('') + '</datalist></div>' +
+      '<div class="field full"><label class="field-label" for="r8-desc">Opis posla (opcionalno)</label><input class="input" id="r8-desc" list="r8-descs" value="' + h(it.desc || '') + '" placeholder="Npr. fasada, knauf, adaptacija" maxlength="80" autocomplete="off"><datalist id="r8-descs"><option value="fasada"></option><option value="knauf"></option><option value="adaptacija"></option></datalist></div>' +
+      (p ? '' : '<div class="field full"><span class="field-label" id="r8-tpl-l">Faze radova</span><div class="r8-tpl" role="radiogroup" aria-labelledby="r8-tpl-l">' +
+        ['fasada', 'unutra', 'prazno'].map(function (k) { const x = C.PREDLOSCI[k]; return '<button type="button" class="r8-tpl-opt' + (k === tpl ? ' on' : '') + '" data-tpl="' + k + '" role="radio" aria-checked="' + (k === tpl ? 'true' : 'false') + '"><b>' + x.naziv + '</b><span>' + x.opis + '</span></button>'; }).join('') +
+        '</div><div class="field-hint">Faze kasnije mijenjaš za svaki projekt posebno.</div></div>') +
+      '<div class="field full"><span class="field-label" id="r8-mode-l">Termin</span><div class="toggle" id="r8-mode" role="group" aria-labelledby="r8-mode-l" style="align-self:flex-start"><button type="button" data-mode="dated" class="' + (mode === 'dated' ? 'active' : '') + '">S terminom</button><button type="button" data-mode="queued" class="' + (mode === 'queued' ? 'active' : '') + '">Bez termina · za ubaciti</button></div>' +
+      '<div class="field-hint" id="r8-mode-hint"' + (mode === 'dated' ? ' hidden' : '') + '>Projekt ide na listu „Za ubaciti”. Termin mu dodijeliš kasnije.</div></div>' +
+      '<div class="r8-date-f"' + (mode === 'queued' ? ' hidden' : '') + '>' + dateField('Planirani početak', dated0 ? it.start : '', { id: 'r8-start' }) + '</div>' +
+      '<div class="r8-date-f"' + (mode === 'queued' ? ' hidden' : '') + '>' + dateField('Planirani kraj', dated0 ? it.end : '', { id: 'r8-end', min: dated0 ? it.start : '' }) + '</div>' +
+      '<div class="field full"><label class="field-label" for="r8-status">Status</label><select class="select" id="r8-status"><option value="potvrdeno"' + (it.confirmed !== false ? ' selected' : '') + '>Potvrđeno</option><option value="okvirno"' + (it.confirmed === false ? ' selected' : '') + '>Okvirno</option></select></div>' +
+      (p ? '<div class="field full"><label class="field-label" for="r8-sati">Sati u Evidenciji sati</label><select class="select" id="r8-sati"><option value="">Isti naziv kao projekt</option>' +
+        satiNames.map(function (n) { return '<option value="' + h(n) + '"' + (p.sati === n ? ' selected' : '') + '>' + h(n) + '</option>'; }).join('') + '</select><div class="field-hint">Odaberi ako se sati za ovaj projekt vode pod drugim nazivom. Po njima se određuje stvarni početak.</div></div>' : '') +
+      '</div><div class="modal-actions"><button type="button" class="btn" data-m="cancel">Odustani</button><button type="button" class="btn btn-primary" data-m="save">' + (p ? 'Spremi' : 'Dodaj') + '</button></div>';
+    const m = openModal(html), root = m.root;
+    if (focus === 'sati') { const se = $('#r8-sati', root); if (se) { try { se.focus(); } catch (e) { /* nije bitno */ } } }
+    function setTpl(k) { tpl = k; $all('.r8-tpl-opt', root).forEach(function (b) { const on = b.dataset.tpl === k; b.classList.toggle('on', on); b.setAttribute('aria-checked', on ? 'true' : 'false'); }); }
+    root.addEventListener('input', function (e) {
+      if (e.target.id === 'r8-desc' && !p && !tplTouched) {
+        const v = e.target.value.toLowerCase();
+        if (/knauf|gips|unutra|suha gradnja|pregrad|spušten/.test(v)) setTpl('unutra'); else if (/fasad|etics|žbuk/.test(v)) setTpl('fasada');
+      }
+    });
+    root.addEventListener('change', function (e) {
+      if (e.target.id === 'r8-start') { const iso = C.euToISO(e.target.value), en = $('#r8-end', root); if (iso) en.dataset.min = iso; else delete en.dataset.min; }
+    });
+    root.addEventListener('click', function (e) {
+      const o = e.target.closest('.r8-tpl-opt'); if (o) { tplTouched = true; setTpl(o.dataset.tpl); return; }
+      const mb = e.target.closest('#r8-mode button');
+      if (mb) {
+        mode = mb.dataset.mode;
+        $all('#r8-mode button', root).forEach(function (x) { x.classList.toggle('active', x === mb); });
+        $all('.r8-date-f', root).forEach(function (x) { x.hidden = mode === 'queued'; });
+        $('#r8-mode-hint', root).hidden = mode === 'dated';
+        return;
+      }
+      const b = e.target.closest('[data-m]'); if (!b) return;
+      if (b.dataset.m === 'cancel') { m.close(); return; }
+      if (!isAdmin) { m.close(); mozeUrediti(); return; }
+      const name = $('#r8-name', root).value.replace(/\s+/g, ' ').trim();
+      if (!name) { toast('Upiši naziv projekta.', 'error'); $('#r8-name', root).focus(); return; }
+      let start = '', end = '';
+      if (mode === 'dated') {
+        const se = $('#r8-start', root), ee = $('#r8-end', root);
+        start = C.euToISO(se.value.trim()); end = C.euToISO(ee.value.trim());
+        if (!start) { toast('Upiši datum početka (DD/MM/YYYY).', 'error'); se.classList.add('invalid'); return; }
+        if (!end) { toast('Upiši datum kraja (DD/MM/YYYY).', 'error'); ee.classList.add('invalid'); return; }
+        if (start > end) { toast('Početak mora biti prije kraja.', 'error'); ee.classList.add('invalid'); return; }
+      }
+      const desc = $('#r8-desc', root).value.replace(/\s+/g, ' ').trim(), confirmed = $('#r8-status', root).value !== 'okvirno';
+      if (!p) {
+        const np = { id: C.uid('p'), project: name, desc: desc, start: start, end: end, confirmed: confirmed, faze: C.fazeIzPredloska(tpl), naplata: [], napomena: '' };
+        state.raspored.push(np); m.close(); commit();
+        if (mode === 'queued') note('Projekt je dodan na listu „Za ubaciti”.', 'success');
+        return;
+      }
+      const oldStart = C.isISO(p.start) ? p.start : '', hadFazeDates = C.fazeAnyDate(p), sel = $('#r8-sati', root) ? $('#r8-sati', root).value : '';
+      p.project = name; p.desc = desc; p.start = start; p.end = end; p.confirmed = confirmed;
+      if (sel && C.norm(sel) !== C.norm(name)) p.sati = sel; else delete p.sati;
+      m.close();
+      if (!start && hadFazeDates) {
+        p.faze.forEach(function (f) { f.planOd = ''; f.planDo = ''; });
+        commit(); note('Projekt je bez termina, pa su planirani termini faza uklonjeni.', 'success'); return;
+      }
+      const delta = (oldStart && start && hadFazeDates) ? C.wdDelta(C.nextWorkday(oldStart), C.nextWorkday(start)) : 0;
+      commit();
+      if (delta !== 0) {
+        confirmBox({ title: 'Pomaknuti i termine faza?', text: 'Početak projekta pomaknut je za ' + C.nRadnih(Math.abs(delta)) + (delta > 0 ? ' unaprijed' : ' unatrag') + '. Planirani termini faza mogu se pomaknuti jednako.', yes: 'Pomakni faze', no: 'Ostavi kako jest' }).then(function (yes) {
+          if (!yes || !isAdmin) return;
+          p.faze.forEach(function (f) { if (C.isISO(f.planOd)) f.planOd = C.shiftWorkdays(f.planOd, delta); if (C.isISO(f.planDo)) f.planDo = C.shiftWorkdays(f.planDo, delta); });
+          commit();
+        });
+      }
+    });
+  }
+
+  /* ---------- prozor: dokle je posao stigao (brzi upis stanja za projekt koji već traje) ---------- */
+  function stanjeModal(p, spremiNaKraju) {
+    const fz = C.faze(p); if (!fz.length) return;
+    let sel = -1, v = -1, spremljeno = false;
+    const m = openModal('<div class="modal-title">Dokle je posao stigao?</div><div class="modal-sub">Odaberi fazu na kojoj se sada radi. Faze prije nje označit će se gotovima, bez datuma.</div>' +
+      '<div class="r8-sm-list" role="radiogroup" aria-label="Faza na kojoj se sada radi">' + fz.map(function (f, i) { return '<button type="button" class="r8-sm-opt" role="radio" aria-checked="false" data-i="' + i + '"><span class="mono">' + (i + 1) + '</span><span>' + h(f.naziv || '') + '</span></button>'; }).join('') +
+      '<button type="button" class="r8-sm-opt alt" role="radio" aria-checked="false" data-i="' + fz.length + '"><span class="mono">✓</span><span>Sve faze su gotove</span></button></div>' +
+      '<div id="r8-sm-pct" hidden><div class="r8-fr-q" style="margin-top:16px">Koliko je te faze odrađeno?</div><div class="r8-steps four" role="group" aria-label="Postotak odrađenog">' +
+      [0, 25, 50, 75].map(function (x) { return '<button type="button" data-v="' + x + '" aria-pressed="false">' + x + ' %</button>'; }).join('') + '</div></div>' +
+      '<div class="modal-actions"><button type="button" class="btn" data-m="cancel">Preskoči</button><button type="button" class="btn btn-primary" data-m="save" disabled>Spremi</button></div>',
+      { onClose: function () { if (spremiNaKraju && !spremljeno && isAdmin) { spremljeno = true; commit(); } } });   /* predložak se sprema i kad se stanje preskoči */
+    const root = m.root;
+    function sync() {
+      $all('.r8-sm-opt', root).forEach(function (b) { const on = +b.dataset.i === sel; b.classList.toggle('on', on); b.setAttribute('aria-checked', on ? 'true' : 'false'); });
+      $all('.r8-steps button', root).forEach(function (b) { const on = +b.dataset.v === v; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); });
+      $('#r8-sm-pct', root).hidden = sel < 0 || sel >= fz.length;
+      $('[data-m="save"]', root).disabled = sel < 0 || (sel < fz.length && v < 0);
+    }
+    root.addEventListener('click', function (e) {
+      const o = e.target.closest('.r8-sm-opt'); if (o) { sel = +o.dataset.i; sync(); return; }
+      const st = e.target.closest('.r8-steps button'); if (st) { v = +st.dataset.v; sync(); return; }
+      const b = e.target.closest('[data-m]'); if (!b) return;
+      if (b.dataset.m === 'cancel') { m.close(); return; }
+      if (b.disabled || !isAdmin) return;
+      C.postaviStanje(p, sel, sel >= fz.length ? 0 : v);
+      const c = C.current(p);
+      ui.fazaOpen = c.active.length ? c.active[0].f.id : null;
+      spremljeno = true;
+      m.close(); commit();
+    });
+  }
+
+  /* ---------- prozor: sažetak za poruku ---------- */
+  function summaryModal() {
+    const text = C.sazetak(rows(), T, ev);
+    const m = openModal('<div class="modal-title">Sažetak za poruku</div><div class="modal-sub">Kratak pregled stanja, spreman za slanje. Zvjezdice u WhatsAppu postaju podebljani naslovi.</div>' +
+      '<textarea class="r8-ta" id="r8-sum-text" readonly style="min-height:260px;font-size:13.5px" aria-label="Sažetak rasporeda"></textarea>' +
+      '<div class="modal-actions"><button type="button" class="btn" data-m="close">Zatvori</button><button type="button" class="btn btn-primary" data-m="copy" data-autofocus>Kopiraj</button></div>');
+    const ta = $('#r8-sum-text', m.root); ta.value = text;
+    m.root.addEventListener('click', function (e) {
+      const b = e.target.closest('[data-m]'); if (!b) return;
+      if (b.dataset.m === 'close') { m.close(); return; }
+      const fallback = function () { ta.focus(); ta.select(); toast('Tekst je označen. Kopiraj ga ručno.'); };
+      try { navigator.clipboard.writeText(text).then(function () { toast('Sažetak je kopiran.', 'success'); }, fallback); } catch (x) { fallback(); }
+    });
+  }
+
+  /* ---------- radnje (klik) ---------- */
+  function moveFaza(p, fid, dir) {
+    const fz = p.faze, i = fz.indexOf(findIn(fz, fid)), j = i + dir;
+    if (i < 0 || j < 0 || j >= fz.length) return;
+    const x = fz[i]; fz[i] = fz[j]; fz[j] = x; commit();
+    const b = $('[data-r8="' + (dir < 0 ? 'faza-up' : 'faza-down') + '"][data-fid="' + fid + '"]');
+    if (b && !b.disabled) { try { b.focus({ preventScroll: true }); } catch (e) { /* nije bitno */ } }
+  }
+  function refreshSum(p) {
+    const st = sumTxt(p), el = $('#r8-fe-sum'), nb = $('#r8-fe-norm');
+    if (el) { el.textContent = st.txt; el.classList.toggle('off', st.sum !== 100); }
+    if (nb) nb.hidden = st.sum === 100;
+  }
+  /* radnje koje samo mijenjaju prikaz */
+  const VIEW = {
+    'view': function (a) { ui.view = a.dataset.v === 'crta' ? 'crta' : 'projekti'; ui.tlScroll = null; render(); },
+    'toggle-done': function () { ui.showDone = !ui.showDone; renderList(); },
+    'zoom': function (a) { ui.zoom = +a.dataset.z; ui.tlScroll = null; renderTimeline(); },
+    'tl-today': function () { ui.tlScroll = null; renderTimeline(); },
+    'tl-done': function () { ui.tlDone = !ui.tlDone; ui.tlScroll = null; renderTimeline(); },
+    'sheet-close': function () { closeSheet(); },
+    'sheet-bg': function (a, e) { if (e.target === a) closeSheet(); },
+    'summary': function () { summaryModal(); }
+  };
+  /* radnje koje mijenjaju podatke: samo uz admin prijavu */
+  const ACT = {
+    'add-project': function () { projectModal(null, false); },
+    'add-queued': function () { projectModal(null, true); },
+    'edit-project': function (a) { if (cur()) projectModal(ui.openId, false, a.dataset.focus); },
+    'faza-toggle': function (a) { ui.fazaOpen = ui.fazaOpen === a.dataset.fid ? null : a.dataset.fid; closePicker(); renderSheet(); },
+    'faza-pct': function (a) {
+      const p = cur(), f = p && findIn(p.faze, a.dataset.fid); if (!f) return;
+      const v = +a.dataset.v, old = { pct: f.pct, poceto: f.poceto, gotovo: f.gotovo }, wasOpen = ui.fazaOpen;
+      if (v === C.pct(f)) return;
+      f.pct = v;
+      if (v === 0) { f.poceto = ''; f.gotovo = ''; }
+      else {
+        if (!C.isISO(f.poceto)) f.poceto = T;
+        if (v === 100) { if (!C.isISO(f.gotovo)) f.gotovo = T; if (f.gotovo < f.poceto) f.poceto = f.gotovo; } else f.gotovo = '';
+      }
+      if (v === 100) {
+        let nx = null, seen = false;
+        p.faze.forEach(function (x) { if (x === f) seen = true; else if (seen && !nx && C.pct(x) < 100) nx = x; });
+        ui.fazaOpen = nx ? nx.id : null;
+      }
+      commit();
+      if (v === 100) note(C.allDone(p) ? 'Sve faze su gotove. Projekt je završen.' : 'Faza je označena kao gotova.', 'success', function () {
+        f.pct = old.pct; f.poceto = old.poceto; f.gotovo = old.gotovo; ui.fazaOpen = wasOpen; commit();
+      });
+    },
+    'faze-edit': function () {
+      const p = cur(); if (!p) return;
+      if (!Array.isArray(p.faze)) p.faze = [];
+      ui.edit = !ui.edit; closePicker();
+      if (!ui.edit) { commit(); return; }
+      renderSheet();
+    },
+    'faze-dist': function () {
+      const p = cur(); if (!p || !C.isISO(p.start) || !C.isISO(p.end)) return;
+      const s0 = S(p).start, a = s0 && s0 <= p.end ? s0 : p.start;
+      const go = function () {
+        const d = C.distribute(p, a, p.end); if (!d) return;
+        d.forEach(function (x, i) { p.faze[i].planOd = x.planOd; p.faze[i].planDo = x.planDo; });
+        commit(); note('Termini faza raspoređeni su kroz ' + C.nRadnih(C.workdays(a, p.end)) + ' (' + C.fmtRange(a, p.end) + ').', 'success');
+      };
+      if (!C.fazeAnyDate(p)) { go(); return; }
+      confirmBox({ title: 'Rasporediti termine ponovno?', text: 'Postojeći planirani termini faza zamijenit će se novima, razmjerno udjelima faza unutar termina ' + C.fmtRange(a, p.end) + '. Stvarni datumi (počelo, završeno) se ne diraju.', yes: 'Rasporedi' }).then(function (yes) { if (yes && isAdmin) go(); });
+    },
+    'faza-up': function (a) { const p = cur(); if (p) moveFaza(p, a.dataset.fid, -1); },
+    'faza-down': function (a) { const p = cur(); if (p) moveFaza(p, a.dataset.fid, 1); },
+    'faza-add': function () {
+      const p = cur(); if (!p) return;
+      if (!Array.isArray(p.faze)) p.faze = [];
+      const f = { id: C.uid('f'), naziv: 'Nova faza', udio: 10, pct: 0, planOd: '', planDo: '', poceto: '', gotovo: '' };
+      p.faze.push(f); commit();
+      const el = document.getElementById('r8fn-' + f.id); if (el) { try { el.focus(); el.select(); } catch (e) { /* nije bitno */ } }
+    },
+    'faza-del': function (a) {
+      const p = cur(), f = p && findIn(p.faze, a.dataset.fid); if (!f) return;
+      const go = function () {
+        let moved = 0;
+        p.faze = p.faze.filter(function (x) { return x !== f; });
+        (Array.isArray(p.naplata) ? p.naplata : []).forEach(function (o) { if (o.uvjet === 'faza' && o.fazaId === f.id) { o.uvjet = 'kraj'; o.fazaId = ''; moved++; } });
+        if (ui.fazaOpen === f.id) ui.fazaOpen = null;
+        commit();
+        if (moved) note('Obrok vezan uz uklonjenu fazu sada dospijeva po završetku svih radova.', 'success');
+      };
+      if (C.pct(f) === 0 && !f.planOd && !f.planDo) { go(); return; }
+      confirmBox({ title: 'Ukloniti fazu?', text: 'Faza „' + (f.naziv || '') + '” ima upisan napredak ili termin. Uklanjanjem se ti podaci gube.', yes: 'Ukloni fazu', danger: true }).then(function (yes) { if (yes && isAdmin) go(); });
+    },
+    'faza-norm': function () {
+      const p = cur(); if (!p || !C.faze(p).length) return;
+      const n = C.normalizeUdjeli(p.faze); p.faze.forEach(function (f, i) { f.udio = n[i]; }); commit();
+    },
+    'tpl': function (a) {
+      const p = cur(); if (!p || !C.PREDLOSCI[a.dataset.tpl]) return;
+      const key = a.dataset.tpl, traje = pocelo(p), go = function () {
+        p.faze = C.fazeIzPredloska(key);
+        (Array.isArray(p.naplata) ? p.naplata : []).forEach(function (o) { if (o.uvjet === 'faza') { o.uvjet = 'kraj'; o.fazaId = ''; } });
+        ui.fazaOpen = null; ui.edit = false;
+        if (traje) { render(); stanjeModal(p, true); } else commit();     /* projekt koji već traje: odmah pitaj dokle je posao stigao */
+      };
+      if (!C.faze(p).length) { go(); return; }
+      confirmBox({ title: 'Zamijeniti faze predloškom?', text: 'Postojeće faze, njihov napredak i termini bit će zamijenjeni predloškom ' + C.PREDLOSCI[key].naziv + '.', yes: 'Zamijeni faze', danger: true }).then(function (yes) { if (yes && isAdmin) go(); });
+    },
+    'stanje': function () { const p = cur(); if (p) stanjeModal(p); },
+    'obrok-add': function () {
+      const p = cur(); if (!p) return;
+      if (!Array.isArray(p.naplata)) p.naplata = [];
+      let sum = 0; p.naplata.forEach(function (o) { sum += Number(o.pct) || 0; });
+      const n = p.naplata.length, hasStart = p.naplata.some(function (o) { return o.uvjet === 'start'; });
+      const o = { id: C.uid('o'), naziv: n === 0 ? 'Avans' : (n + 1) + '. obrok', pct: 0, uvjet: !hasStart && n === 0 ? 'start' : 'kraj', fazaId: '', rijeseno: false, rijesenoDatum: '' };
+      if (sum > 0 && sum < 100) o.pct = Math.round((100 - sum) * 10) / 10;
+      p.naplata.push(o); ui.obrokOpen = o.id; commit();
+      const el = document.getElementById('r8op-' + o.id); if (el && !isCoarse()) { try { el.focus(); el.select(); } catch (e) { /* nije bitno */ } }
+    },
+    'obrok-toggle': function (a) { ui.obrokOpen = ui.obrokOpen === a.dataset.oid ? null : a.dataset.oid; closePicker(); renderSheet(); },
+    'obrok-rijesi': function (a) { const p = cur(), o = p && findIn(p.naplata, a.dataset.oid); if (!o) return; o.rijeseno = true; o.rijesenoDatum = T; commit(); },
+    'obrok-otvori': function (a) { const p = cur(), o = p && findIn(p.naplata, a.dataset.oid); if (!o) return; o.rijeseno = false; o.rijesenoDatum = ''; commit(); },
+    'obrok-del': function (a) {
+      const p = cur(), o = p && findIn(p.naplata, a.dataset.oid); if (!o) return;
+      const i = p.naplata.indexOf(o); p.naplata.splice(i, 1); ui.obrokOpen = null; commit();
+      note('Obrok uklonjen.', '', function () { if (!Array.isArray(p.naplata)) p.naplata = []; p.naplata.splice(Math.min(i, p.naplata.length), 0, o); commit(); });
+    },
+    'all-done': function () {
+      const p = cur(); if (!p) return;
+      confirmBox({ title: 'Označiti sve faze gotovima?', text: 'Sve faze projekta „' + (p.project || '') + '” dobit će 100 %, a projekt prelazi u završene.', yes: 'Označi gotovim' }).then(function (yes) {
+        if (!yes || !isAdmin) return;
+        C.faze(p).forEach(function (f) { if (C.pct(f) < 100) { f.pct = 100; if (!C.isISO(f.poceto)) f.poceto = T; f.gotovo = T; } });
+        ui.fazaOpen = null; commit();
+      });
+    },
+    'del-project': function () {
+      const p = cur(); if (!p) return;
+      confirmBox({ title: 'Ukloniti projekt?', text: 'Projekt „' + (p.project || '') + '” uklanja se iz rasporeda zajedno s fazama i planom naplate. Sati, troškovi i ostali podaci projekta ostaju.', yes: 'Ukloni projekt', danger: true }).then(function (yes) {
+        if (!yes || !isAdmin) return;
+        const L = state.raspored, i = L.indexOf(p); if (i < 0) return;
+        L.splice(i, 1);
+        closeSheet();
+        saveData();
+        note('Projekt uklonjen iz rasporeda.', '', function () { state.raspored.splice(Math.min(i, state.raspored.length), 0, p); commit(); });
+      });
+    }
+  };
+
+  /* ---------- promjene u poljima ---------- */
+  const CHG = {
+    'faza-date': function (el) {
+      const p = cur(), f = p && findIn(p.faze, el.dataset.fid), k = el.dataset.k; if (!f || ['planOd', 'planDo', 'poceto', 'gotovo'].indexOf(k) < 0) return;
+      const raw = el.value.trim();
+      let iso = raw ? C.euToISO(raw) : '';
+      if (raw && !iso) { el.classList.add('invalid'); toast('Datum nije ispravan. Upiši ga kao DD/MM/YYYY.', 'error'); return; }
+      if (iso && (k === 'poceto' || k === 'gotovo') && iso > T) { iso = T; toast('Stvarni datum ne može biti u budućnosti, pa je upisan današnji.', 'error'); }
+      f[k] = iso;
+      if (k === 'planOd' && f.planOd && f.planDo && f.planDo < f.planOd) f.planDo = f.planOd;
+      if (k === 'planDo' && f.planOd && f.planDo && f.planDo < f.planOd) f.planOd = f.planDo;
+      if (k === 'poceto' && f.poceto && f.gotovo && f.gotovo < f.poceto) f.gotovo = f.poceto;
+      if (k === 'gotovo' && f.poceto && f.gotovo && f.gotovo < f.poceto) f.poceto = f.gotovo;
+      commitSoon();
+    },
+    'faza-name': function (el) {
+      const p = cur(), f = p && findIn(p.faze, el.dataset.fid); if (!f) return;
+      const v = el.value.replace(/\s+/g, ' ').trim().slice(0, 60);
+      if (!v) { el.value = f.naziv; return; }
+      f.naziv = v; el.value = v; saveData(); fresh();
+    },
+    'faza-udio': function (el) {
+      const p = cur(), f = p && findIn(p.faze, el.dataset.fid); if (!f) return;
+      let v = Math.round(Number(String(el.value).replace(',', '.').replace(/[^\d.]/g, '')));
+      if (!(v >= 1)) v = 1; if (v > 100) v = 100;
+      f.udio = v; el.value = v; saveData(); fresh(); refreshSum(p);
+    },
+    'obrok-naziv': function (el) {
+      const p = cur(), o = p && findIn(p.naplata, el.dataset.oid); if (!o) return;
+      const v = el.value.replace(/\s+/g, ' ').trim().slice(0, 40);
+      if (!v) { el.value = o.naziv; return; }
+      o.naziv = v; commitSoon();
+    },
+    'obrok-pct': function (el) {
+      const p = cur(), o = p && findIn(p.naplata, el.dataset.oid); if (!o) return;
+      let v = Math.round(Number(String(el.value).replace(',', '.').replace(/[^\d.]/g, '')) * 10) / 10;
+      if (!(v >= 0)) v = 0; if (v > 100) v = 100;
+      o.pct = v; commitSoon();
+    },
+    'obrok-uvjet': function (el) {
+      const p = cur(), o = p && findIn(p.naplata, el.dataset.oid); if (!o) return;
+      const v = el.value;
+      if (v.indexOf('faza:') === 0 && findIn(p.faze, v.slice(5))) { o.uvjet = 'faza'; o.fazaId = v.slice(5); }
+      else { o.uvjet = v === 'start' ? 'start' : 'kraj'; o.fazaId = ''; }
+      commitSoon();
+    },
+    'obrok-datum': function (el) {
+      const p = cur(), o = p && findIn(p.naplata, el.dataset.oid); if (!o) return;
+      const raw = el.value.trim();
+      let iso = raw ? C.euToISO(raw) : '';
+      if (raw && !iso) { el.classList.add('invalid'); toast('Datum nije ispravan. Upiši ga kao DD/MM/YYYY.', 'error'); return; }
+      if (iso && iso > T) { iso = T; toast('Datum ne može biti u budućnosti, pa je upisan današnji.', 'error'); }
+      o.rijesenoDatum = iso; commitSoon();
+    },
+    'napomena': function (el) { const p = cur(); if (!p) return; p.napomena = el.value.replace(/\s+/g, ' ').trim().slice(0, 400); saveData(); }
+  };
+
+  /* ---------- događaji (vežu se jednom; reagiraju samo na elemente ovog taba) ---------- */
+  function ptrEnd() {
+    ptrDown = false;
+    if (pan) {
+      const was = pan; pan = null; was.el.classList.remove('panning');
+      if (was.moved) { ui.tlScroll = was.el.scrollLeft; skipClick = true; setTimeout(function () { skipClick = false; }, 0); }
+    }
+    if (pending) { pending = false; setTimeout(function () { render(true); }, 0); }
+  }
+  function bind() {
+    if (bound) return;
+    bound = true;
+    document.addEventListener('pointerdown', function (e) {
+      ptrDown = true;
+      /* vremenska crta: povlačenje mišem pomiče prikaz */
+      const sc = e.pointerType === 'mouse' && e.button === 0 && e.target.closest ? e.target.closest('.r8-tl-scroll') : null;
+      pan = sc ? { el: sc, x: e.clientX, left: sc.scrollLeft, moved: false } : null;
+    }, true);
+    document.addEventListener('pointermove', function (e) {
+      if (!pan) return;
+      const dx = e.clientX - pan.x;
+      if (!pan.moved && Math.abs(dx) < 5) return;
+      pan.moved = true; pan.el.classList.add('panning'); pan.el.scrollLeft = pan.left - dx;
+    }, true);
+    document.addEventListener('pointerup', ptrEnd, true);
+    document.addEventListener('pointercancel', ptrEnd, true);
+    document.addEventListener('click', function (e) {
+      const tg = e.target; if (!tg || !tg.closest) return;
+      const pick = tg.closest('[data-r8-pick]');
+      if (pick) { openPicker(pick.parentNode.querySelector('.r8-date')); return; }
+      const di = tg.closest('.r8-date');
+      if (di) { if (di.readOnly) openPicker(di); return; }
+      const a = tg.closest('[data-r8]');
+      if (a) {
+        if (skipClick) { skipClick = false; return; }
+        const k = a.dataset.r8;
+        if (VIEW[k]) { VIEW[k](a, e); return; }
+        if (ACT[k] && mozeUrediti()) ACT[k](a, e);
+        return;
+      }
+      const o = tg.closest('[data-r8-open]');
+      if (o) { if (skipClick) { skipClick = false; return; } openProject(o.dataset.r8Open, o.dataset.r8Focus); }
+    });
+    document.addEventListener('change', function (e) {
+      const el = e.target, act = el && el.dataset ? el.dataset.r8c : '';
+      if (!act || !CHG[act]) return;
+      if (!isAdmin) { mozeUrediti(); return; }
+      CHG[act](el, e);
+    });
+    document.addEventListener('input', function (e) {
+      const el = e.target;
+      if (el && el.classList && el.classList.contains('r8-date')) maskDate(el, e);
+    });
+    document.addEventListener('keydown', function (e) {
+      const el = e.target;
+      if (el && el.classList && el.classList.contains('r8-date')) {
+        el._lv = el.value; el._ls = el.selectionStart || 0;
+        if (e.key === 'Enter') { e.preventDefault(); el.blur(); return; }
+      }
+      if (e.key === 'Escape') {
+        if (pickerRef) { closePicker(); e.stopPropagation(); return; }           /* prvo kalendar, pa prozor, pa detalj */
+        if (document.querySelector('#modalMount .modal-backdrop')) return;       /* prozor zatvara aplikacija */
+        if (ui.openId) { e.stopPropagation(); closeSheet(); }
+        return;
+      }
+      if (!el || !el.matches) return;
+      if ((e.key === 'Enter' || e.key === ' ') && el.matches('[data-r8-open][role="button"]')) { e.preventDefault(); openProject(el.dataset.r8Open, el.dataset.r8Focus); return; }
+      if (e.key === 'Enter' && el.tagName === 'INPUT' && el.dataset && CHG[el.dataset.r8c]) el.blur();
+    }, true);
+    let zadnjaSirina = window.innerWidth;
+    window.addEventListener('resize', function () {
+      if (window.innerWidth === zadnjaSirina) return;                            /* samo promjena širine; visina se na mobitelu mijenja pri pomicanju */
+      zadnjaSirina = window.innerWidth;
+      clearTimeout(resizeT);
+      resizeT = setTimeout(function () {
+        if (activeTab !== 'raspored' || !$('.r8', panel())) return;
+        const ae = document.activeElement;
+        if (ae && ae.matches && ae.matches('input,textarea,select')) return;     /* tipkovnica na mobitelu mijenja visinu prozora */
+        if (ui.view === 'crta') { keepScroll(); renderTimeline(); }
+        if (ui.openId && !ui.edit) renderSheet();
+      }, 180);
+    });
+    window.addEventListener('popstate', function () {
+      if (ui.back) { ui.back = false; return; }                                  /* vlastiti povratak nakon zatvaranja detalja */
+      if (!ui.hist) return;
+      ui.hist = false;
+      if (pickerRef) { closePicker(); histPush(); return; }
+      if (modalRef) { modalRef.close(); if (ui.openId) histPush(); return; }
+      if (ui.openId) closeSheet(true);
+    });
+  }
+  /* ako se novi prikaz ne može iscrtati, makni njegove slojeve da stari prikaz ostane upotrebljiv */
+  function reset() {
+    closePicker();
+    ui.openId = null; ui.hist = false;
+    const mt = document.getElementById('r8-sheet-mount'); if (mt) mt.innerHTML = '';
+    document.body.classList.remove('r8-lock'); document.body.style.paddingRight = '';
+  }
+
+  return { render: render, reset: reset };
+})();
+
+/* Tab Raspored: novi prikaz; ako se iz bilo kojeg razloga ne može iscrtati, otvara se stari. */
+function renderRaspored() {
+  try {
+    rsp8.render();
+  } catch (err) {
+    console.error('Raspored v8:', err);
+    try { rsp8.reset(); } catch (e) { /* nije bitno */ }
+    renderRasporedV7();
+    const pn = document.getElementById('panel-raspored');
+    if (pn) pn.insertAdjacentHTML('afterbegin', '<div class="v4-note">Novi prikaz rasporeda trenutno se ne može prikazati, pa je otvoren stari. Podaci su netaknuti.</div>');
+  }
+}
+
+function injectV8Css() {
+  if (document.getElementById('sr-v8-css')) return;
+  const st = document.createElement('style');
+  st.id = 'sr-v8-css';
+  st.textContent = `
+    /* ===== v8 · Raspored po fazama ===== */
+    .r8, #r8-sheet-mount, #r8-pop-mount, .r8-modal, .r8-toast {
+      --r8-acc: #3d6b4d; --r8-soft: #e9f1ea; --r8-mid: #bfd5c5; --r8-deep: #23452f;
+      --r8-amber: #8a6a15; --r8-amber-soft: #f6eeda; --r8-amber-line: #c9a227; --r8-info: #1e3a5f; --r8-info-soft: #e8edf3;
+    }
+    body.r8-lock { overflow: hidden; }
+    .r8 svg, #r8-sheet-mount svg, #r8-pop-mount svg, .r8-modal svg { flex: none; }
+    .r8 :focus-visible, #r8-sheet-mount :focus-visible, #r8-pop-mount :focus-visible, .r8-modal :focus-visible { outline: 2px solid var(--r8-acc); outline-offset: 2px; }
+    .r8 .mono, #r8-sheet-mount .mono, .r8-modal .mono, .r8-pc-date, .r8-pc-pct, .r8-kpi b, .r8-steps button, .r8-tl-lsub, .r8-df-w .input { word-spacing: -.26em; }
+    .r8-head { margin-bottom: 20px; }
+    .r8-views button { min-height: 36px; }
+    .r8-hint { font-size: 12px; color: var(--muted); line-height: 1.5; margin-top: 12px; }
+    .r8-ta { width: 100%; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; font-size: 14px; min-height: 76px; resize: vertical; line-height: 1.45; transition: border-color .15s, box-shadow .15s; }
+    .r8-ta:focus { border-color: var(--r8-acc); box-shadow: 0 0 0 3px var(--r8-soft); }
+    .r8-ta::placeholder { color: var(--muted-2); }
+
+    /* oznake */
+    .r8-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 1; padding: 4px 9px; border-radius: 999px; white-space: nowrap; font-weight: 500; }
+    .r8-chip.solid { background: var(--r8-acc); color: #fff; }
+    .r8-chip.out { border: 1px solid var(--r8-acc); color: var(--muted); padding: 3px 8px; }
+    .r8-chip.q { border: 1px dashed var(--r8-acc); color: var(--r8-acc); padding: 3px 8px; }
+    .r8-chip.ok { background: var(--positive-soft); color: var(--positive); }
+    .r8-chip.warn { background: var(--r8-amber-soft); color: var(--r8-amber); }
+    .r8-chip.bad { background: var(--negative-soft); color: var(--negative); }
+    .r8-chip.info { background: var(--r8-info-soft); color: var(--r8-info); }
+    .r8-chip.mute { background: var(--surface-2); color: var(--muted); }
+
+    /* polje za datum */
+    .r8-df { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .r8-df-l { font-size: 12px; font-weight: 500; color: var(--muted); letter-spacing: .04em; }
+    .r8-df-w { position: relative; display: block; }
+    .r8-df-w .input { padding-right: 42px; font-family: var(--font-mono); font-size: 13.5px; min-height: 42px; }
+    .r8-df-b { position: absolute; right: 3px; top: 3px; bottom: 3px; width: 36px; display: grid; place-items: center; color: var(--muted); border-radius: 6px; }
+    .r8-df-b:hover { color: var(--r8-acc); background: var(--r8-soft); }
+
+    /* popis projekata */
+    .r8-lv { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 28px; align-items: start; }
+    .r8-lv-main { min-width: 0; }
+    .r8-lv-aside { position: sticky; top: 140px; display: flex; flex-direction: column; gap: 14px; max-height: calc(100vh - 160px); overflow-y: auto; overscroll-behavior: contain; }
+    .r8-sec { display: flex; align-items: baseline; gap: 8px; font-size: 11.5px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-weight: 600; margin: 24px 0 10px; }
+    .r8-sec:first-child { margin-top: 0; }
+    .r8-sec .n { font-family: var(--font-mono); font-weight: 500; color: var(--muted-2); letter-spacing: 0; }
+    .r8-pc { position: relative; display: block; width: 100%; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 18px; margin-bottom: 10px; cursor: pointer; transition: border-color .15s var(--ease), box-shadow .15s var(--ease); -webkit-tap-highlight-color: transparent; }
+    .r8-pc:hover { border-color: var(--r8-acc); box-shadow: var(--shadow-sm); }
+    .r8-pc-title { min-width: 0; display: flex; align-items: baseline; column-gap: 8px; row-gap: 2px; flex-wrap: wrap; }
+    .r8-pc-name { font-size: 15.5px; font-weight: 600; color: var(--ink); line-height: 1.3; overflow-wrap: anywhere; }
+    .r8-pc-desc { font-size: 13px; color: var(--muted); }
+    .r8-pc-chips { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    .r8-pc-date { font-family: var(--font-mono); font-size: 12.5px; color: var(--ink-2); white-space: nowrap; display: inline-flex; flex-wrap: wrap; column-gap: 12px; row-gap: 2px; align-items: baseline; }
+    .r8-pc-est { color: var(--r8-amber); }
+    .r8-pc-est.bad { color: var(--negative); }
+    .r8-pc-sub { font-size: 12.5px; color: var(--muted); }
+    /* u tijeku */
+    .r8-pc.a { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(220px, 1fr) auto; grid-template-areas: "title bar foot" "now bar foot"; column-gap: 26px; row-gap: 4px; align-items: center; padding-left: 22px; }
+    .r8-pc.a::before { content: ''; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--r8-acc); }
+    .r8-pc.a.f-behind::before, .r8-pc.a.f-notstarted::before { background: var(--r8-amber-line); }
+    .r8-pc.a.f-overdue::before { background: var(--negative); }
+    .r8-pc.a .r8-pc-title { grid-area: title; align-self: end; }
+    .r8-pc.a .r8-pc-now { grid-area: now; align-self: start; font-size: 13.5px; color: var(--muted); min-width: 0; line-height: 1.4; }
+    .r8-pc-now b { color: var(--ink); font-weight: 600; }
+    .r8-pc-k::after { content: ' · '; }
+    .r8-pc-nof { color: var(--muted); }
+    .r8-pc-set { display: inline-flex; align-items: center; margin-left: 10px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--r8-mid); color: var(--r8-acc); font-size: 12px; font-weight: 500; white-space: nowrap; }
+    .r8-pc-set:hover { background: var(--r8-soft); }
+    .r8-pc.a .r8-pc-bar { grid-area: bar; min-width: 0; display: flex; align-items: center; gap: 14px; }
+    .r8-pc-bar.txt { font-size: 13px; color: var(--muted); }
+    .r8-pc-bar.txt b { color: var(--ink-2); font-weight: 600; }
+    .r8-pc-pct { flex: none; min-width: 50px; text-align: right; font-family: var(--font-mono); font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink); }
+    .r8-pc.a .r8-pc-foot { grid-area: foot; display: flex; flex-direction: column-reverse; align-items: flex-end; gap: 7px; min-width: 150px; }
+    .r8-pc.a .r8-pc-date { flex-direction: column; align-items: flex-end; }
+    /* traka napretka po fazama */
+    .r8-pbar { position: relative; display: flex; gap: 2px; height: 10px; flex: 1; min-width: 0; }
+    .r8-pbar.big { height: 14px; }
+    .r8-pseg { position: relative; min-width: 5px; background: var(--line); border-radius: 2px; overflow: hidden; }
+    .r8-pseg:first-child { border-top-left-radius: 5px; border-bottom-left-radius: 5px; }
+    .r8-pseg:last-of-type { border-top-right-radius: 5px; border-bottom-right-radius: 5px; }
+    .r8-pseg i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--r8-acc); }
+    .r8-pseg.part { background: var(--r8-mid); }
+    .r8-ptick { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--ink); border-radius: 1px; pointer-events: none; }
+    .r8-ptick b { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); margin-top: 3px; font: 500 10px/1 var(--font-mono); color: var(--muted); letter-spacing: .04em; white-space: nowrap; }
+    .r8-ptick.l b { left: -1px; transform: none; }
+    .r8-ptick.r b { left: auto; right: -1px; transform: none; }
+    /* nadolazeći, završeni, za ubaciti */
+    .r8-pc.u, .r8-pc.d { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title foot" "sub foot"; column-gap: 16px; row-gap: 2px; align-items: center; }
+    .r8-pc.u .r8-pc-title, .r8-pc.d .r8-pc-title { grid-area: title; }
+    .r8-pc.u .r8-pc-sub, .r8-pc.d .r8-pc-sub { grid-area: sub; }
+    .r8-pc.u .r8-pc-foot, .r8-pc.d .r8-pc-foot { grid-area: foot; display: flex; align-items: center; gap: 10px; }
+    .r8-pc.d .r8-pc-name { font-weight: 500; color: var(--ink-2); }
+    .r8-pc.qd { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 12px 14px; border-style: dashed; margin-bottom: 8px; }
+    .r8-pc.qd .r8-pc-chips { justify-content: flex-start; }
+    .r8-done-toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); padding: 14px 4px 8px; min-height: 44px; }
+    .r8-done-toggle:hover { color: var(--ink); }
+    .r8-empty { text-align: center; color: var(--muted); padding: 48px 16px; }
+    /* sa strane: za ubaciti, traži pažnju */
+    .r8-as-card { background: var(--surface); border: 1px dashed var(--line-strong); border-radius: 14px; padding: 16px; }
+    .r8-as-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin-bottom: 12px; min-height: 30px; }
+    .r8-as-add { width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); display: inline-grid; place-items: center; transition: all .15s var(--ease-snap); }
+    .r8-as-add:hover { background: var(--r8-soft); border-color: var(--r8-acc); color: var(--r8-acc); }
+    .r8-as-empty { font-size: 13px; color: var(--muted); padding: 2px 2px 8px; }
+    .r8-as-hint { font-size: 12px; color: var(--muted); line-height: 1.5; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+    .r8-as-ends { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line); }
+    .r8-as-ends-t { font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--muted); margin-bottom: 6px; }
+    .r8-ae-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; font-size: 12.5px; color: var(--ink-2); padding: 3px 0; align-items: baseline; }
+    .r8-ae-row .mono { font-size: 12px; color: var(--ink); }
+    .r8-ae-row i { font-style: normal; color: var(--r8-amber); font-size: 11.5px; }
+    .r8-att { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px 12px; background: transparent; }
+    .r8-att .r8-as-title { margin-bottom: 6px; }
+    .r8-att-n { display: inline-block; margin-left: 8px; font-family: var(--font-mono); background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line); border-radius: 999px; padding: 2px 7px; font-size: 10.5px; line-height: 1.2; letter-spacing: 0; }
+    .r8-att-item { display: flex; align-items: flex-start; gap: 10px; width: 100%; text-align: left; padding: 9px 0; border-top: 1px solid var(--line); }
+    .r8-att-item:hover .r8-att-txt strong { text-decoration: underline; text-underline-offset: 3px; }
+    .r8-att-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 7px; flex: none; }
+    .r8-att-item.l3 .r8-att-dot { background: var(--negative); }
+    .r8-att-item.l2 .r8-att-dot { background: var(--r8-amber-line); }
+    .r8-att-item.l1 .r8-att-dot { background: var(--r8-info); }
+    .r8-att-txt { flex: 1; min-width: 0; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+    .r8-att-txt strong { display: block; font-weight: 600; color: var(--ink-2); font-size: 13px; }
+    .r8-att-sum { margin-top: 8px; font-size: 12.5px; font-weight: 500; color: var(--r8-acc); padding: 8px 0 2px; min-height: 36px; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--r8-mid); }
+    .r8-att-sum:hover { text-decoration-color: var(--r8-acc); }
+
+    /* vremenska crta */
+    .r8-tl { --tlr: 50px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); overflow: hidden; }
+    .r8-tl-tools { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+    .r8-tl-tools-l { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .r8-tl-tools .btn-sm { min-height: 36px; }
+    .r8-tl-legend { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
+    .r8-tl-legend span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .r8-tl-legend i { display: inline-block; width: 18px; height: 10px; border-radius: 3px; }
+    .r8-tl-legend.bottom { display: none; padding: 10px 14px; border-top: 1px solid var(--line); }
+    .r8-lg-done { background: var(--r8-acc); }
+    .r8-lg-plan { background: var(--r8-soft); box-shadow: inset 0 0 0 1px var(--r8-mid); }
+    .r8-lg-okv { border: 1.5px dashed var(--r8-acc); }
+    .r8-lg-late { background: repeating-linear-gradient(135deg, rgba(155,44,44,.3) 0 3px, rgba(155,44,44,.1) 3px 6px); }
+    .r8-lg-proj { border: 1.5px dashed var(--r8-amber-line); }
+    .r8-lg-time, .r8-lg-fin { background: var(--muted-2); }
+    .r8-lg-fin { opacity: .55; }
+    .r8-tl-frame { display: flex; }
+    .r8-tl-left { flex: none; width: 200px; border-right: 1px solid var(--line); background: var(--surface); position: relative; z-index: 2; }
+    .r8-tl-lh { height: 52px; display: flex; align-items: flex-end; padding: 0 12px 8px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+    .r8-tl-lrow { height: var(--tlr); border-top: 1px solid var(--line); display: flex; flex-direction: column; justify-content: center; gap: 1px; padding: 0 12px; width: 100%; text-align: left; transition: background .12s; }
+    .r8-tl-lrow:hover { background: var(--surface-2); }
+    .r8-tl-lname { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+    .r8-tl-lsub { font-size: 11px; color: var(--muted); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+    .r8-tl-lload { height: 36px; border-top: 1px solid var(--line-strong); background: var(--surface-2); display: flex; align-items: center; padding: 0 12px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--muted); }
+    .r8-tl-scroll { flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; cursor: grab; }
+    .r8-tl-scroll.panning { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+    .r8-tl-canvas { position: relative; }
+    .r8-tl-head { position: relative; height: 52px; }
+    .r8-tl-m { position: absolute; top: 0; height: 30px; border-left: 1px solid var(--line-strong); padding: 8px 8px 0; font-size: 12px; font-weight: 600; color: var(--ink-2); white-space: nowrap; overflow: hidden; }
+    .r8-tl-w { position: absolute; top: 30px; height: 22px; border-left: 1px solid var(--line); padding: 5px 0 0 4px; font: 500 10.5px/1 var(--font-mono); color: var(--muted); white-space: nowrap; overflow: hidden; }
+    .r8-tl-gl { position: absolute; top: 52px; bottom: 0; width: 1px; background: var(--line); pointer-events: none; }
+    .r8-tl-gl.m { background: var(--line-strong); }
+    .r8-tl-row { position: relative; height: var(--tlr); border-top: 1px solid var(--line); cursor: pointer; }
+    .r8-tl-row:hover { background: rgba(61,107,77,.04); }
+    .r8-tl-bar { position: absolute; top: calc(var(--tlr) / 2 - 11px); height: 22px; }
+    .r8-tl-seg { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: var(--r8-soft); box-shadow: inset 0 0 0 1px var(--r8-mid); overflow: hidden; }
+    .r8-tl-seg i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--r8-acc); }
+    .r8-tl-bar.okv .r8-tl-seg { background: transparent; box-shadow: none; border: 1.5px dashed var(--r8-acc); }
+    .r8-tl-bar.fin .r8-tl-seg { background: var(--line); box-shadow: none; }
+    .r8-tl-bar.fin .r8-tl-seg i { background: var(--muted-2); }
+    .r8-tl-bar.nof .r8-tl-seg i { background: var(--muted-2); }
+    .r8-tl-late { position: absolute; top: calc(var(--tlr) / 2 - 11px); height: 22px; border-radius: 0 4px 4px 0; background: repeating-linear-gradient(135deg, rgba(155,44,44,.3) 0 4px, rgba(155,44,44,.1) 4px 8px); box-shadow: inset 0 0 0 1px rgba(155,44,44,.35); }
+    .r8-tl-proj { position: absolute; top: calc(var(--tlr) / 2 - 11px); height: 22px; border: 1.5px dashed var(--r8-amber-line); border-left: none; border-radius: 0 4px 4px 0; }
+    .r8-tl-today { position: absolute; top: 26px; bottom: 36px; width: 2px; margin-left: -1px; background: var(--ink); z-index: 1; pointer-events: none; }
+    .r8-tl-today b { position: absolute; top: 0; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; font: 500 10px/1 var(--font-mono); padding: 4px 7px; border-radius: 999px; white-space: nowrap; }
+    .r8-tl-load { position: relative; height: 36px; border-top: 1px solid var(--line-strong); background: var(--surface-2); }
+    .r8-tl-lc { position: absolute; top: 7px; height: 22px; border-radius: 5px; display: grid; place-items: center; font: 600 11px/1 var(--font-mono); }
+    .r8-tl-lc.c1 { background: var(--r8-soft); color: var(--r8-acc); }
+    .r8-tl-lc.c2 { background: var(--r8-mid); color: var(--r8-deep); }
+    .r8-tl-lc.c3 { background: var(--r8-acc); color: #fff; }
+    .r8-tl-lc.c4 { background: var(--r8-deep); color: #fff; }
+    .r8-tl-foot { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 12px 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+    .r8-tl-q { display: inline-flex; align-items: center; gap: 6px; border: 1px dashed var(--r8-acc); color: var(--r8-acc); border-radius: 999px; padding: 5px 11px; font-size: 12.5px; min-height: 32px; }
+    .r8-tl-q:hover { background: var(--r8-soft); }
+    .r8-tl-note { font-size: 12px; color: var(--muted); margin-top: 12px; line-height: 1.5; max-width: 96ch; }
+
+    /* detalj projekta */
+    .r8-sheet-backdrop { position: fixed; inset: 0; z-index: 90; background: rgba(10,10,10,.45); display: flex; justify-content: flex-end; }
+    .r8-sheet-backdrop.in { animation: fadeIn .2s var(--ease) both; }
+    .r8-sheet { width: min(640px, 100%); height: 100%; background: var(--bg); box-shadow: var(--shadow-lg); display: flex; flex-direction: column; }
+    .r8-sheet-backdrop.in .r8-sheet { animation: r8SheetIn .28s var(--ease) both; }
+    @keyframes r8SheetIn { from { transform: translateX(28px); opacity: 0; } to { transform: none; opacity: 1; } }
+    @keyframes r8SheetUp { from { transform: translateY(28px); opacity: 0; } to { transform: none; opacity: 1; } }
+    .r8-sheet-head { flex: none; display: flex; align-items: center; gap: 12px; padding: 14px 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
+    .r8-sheet-head .btn-sm { min-height: 38px; }
+    .r8-sheet-title { flex: 1; min-width: 0; }
+    .r8-sheet-name { font-family: var(--font-display); font-weight: 500; font-size: 22px; line-height: 1.15; letter-spacing: -.02em; overflow-wrap: anywhere; }
+    .r8-sheet-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin-top: 4px; }
+    .r8-sheet-body { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 18px 20px calc(40px + env(safe-area-inset-bottom, 0px)); }
+    .r8-sheet .btn-sm { min-height: 34px; }
+    .r8-blk { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: 18px; margin-bottom: 14px; }
+    .r8-blk-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+    .r8-blk-head h3 { font-family: var(--font-display); font-weight: 500; font-size: 19px; letter-spacing: -.015em; }
+    .r8-blk-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .r8-st-top { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    .r8-st-pct { font-family: var(--font-display); font-weight: 500; font-size: 46px; line-height: .9; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+    .r8-st-pct span { font-size: 24px; color: var(--muted); margin-left: 2px; }
+    .r8-st-cap { font-size: 13px; color: var(--ink-2); line-height: 1.3; padding-bottom: 2px; }
+    .r8-st-cap span { color: var(--muted); font-size: 12px; }
+    .r8-st-chips { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; padding-bottom: 4px; }
+    .r8-st-bar { padding-bottom: 18px; }
+    .r8-st-bar.notick { padding-bottom: 6px; }
+    .r8-st-msg { font-size: 14px; color: var(--ink-2); margin-bottom: 12px; }
+    .r8-st-msg.muted { color: var(--muted); }
+    .r8-kpi { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: var(--radius-md); overflow: hidden; }
+    .r8-kpi > div { background: var(--surface); padding: 12px 12px 11px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .r8-kpi .k { font-size: 10.5px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+    .r8-kpi b { font-family: var(--font-mono); font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.35; }
+    .r8-kpi i { font-style: normal; font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+    .r8-kpi .warn { background: #fbf6e8; } .r8-kpi .warn b, .r8-kpi .warn .k, .r8-kpi .warn i { color: #7a5c10; }
+    .r8-kpi .bad { background: var(--negative-soft); } .r8-kpi .bad b, .r8-kpi .bad .k, .r8-kpi .bad i { color: var(--negative); }
+    .r8-kpi .good { background: var(--positive-soft); } .r8-kpi .good b, .r8-kpi .good .k, .r8-kpi .good i { color: var(--positive); }
+    .r8-ev { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line-strong); }
+    .r8-ev-t { font-size: 10.5px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 5px; }
+    .r8-ev-b { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 14px; color: var(--ink); }
+    .r8-ev-b b { font-weight: 600; }
+    .r8-ev-b span { color: var(--muted-2); }
+    .r8-ev-s { font-size: 12.5px; color: var(--muted); line-height: 1.5; margin-top: 2px; }
+    .r8-ev .btn { margin-top: 10px; }
+    /* faze */
+    .r8-fz { border: 1px solid var(--line); border-radius: var(--radius-md); overflow: hidden; }
+    .r8-fz-brzo { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; background: var(--r8-soft); border: 1px solid var(--r8-mid); border-radius: var(--radius-md); padding: 10px 12px; margin-bottom: 12px; font-size: 13px; color: var(--r8-deep); }
+    .r8-fr { border-bottom: 1px solid var(--line); }
+    .r8-fr:last-child { border-bottom: none; }
+    .r8-fr-main { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 10px 12px 10px 14px; min-height: 56px; transition: background .12s; }
+    button.r8-fr-main:hover, .r8-fr.open > .r8-fr-main { background: var(--surface-2); }
+    .r8-fr-main.ro { min-height: 52px; padding-right: 14px; }
+    .r8-fr-ring { flex: none; width: 22px; height: 22px; }
+    .r8-fr-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .r8-fr-name { font-size: 14.5px; font-weight: 500; color: var(--ink); line-height: 1.3; }
+    .r8-fr-no { color: var(--muted-2); font-size: 12px; margin-right: 8px; }
+    .r8-fr.is-done .r8-fr-name { color: var(--muted); }
+    .r8-fr-plan { font-size: 11.5px; color: var(--muted); }
+    .r8-fr-st-m, .r8-fr-plan.only-m { display: none; }
+    .r8-fr.is-done .r8-fr-st-m { color: var(--positive); }
+    .r8-fr.is-late .r8-fr-st-m { color: var(--negative); }
+    .r8-fr-state { flex: none; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
+    .r8-fr.is-done .r8-fr-state { color: var(--positive); }
+    .r8-fr.is-late .r8-fr-state { color: var(--negative); }
+    .r8-fr-chev { flex: none; color: var(--muted-2); transition: transform .2s var(--ease); }
+    .r8-fr.open .r8-fr-chev { transform: rotate(180deg); }
+    .r8-fr-panel { padding: 6px 14px 16px 48px; background: var(--surface-2); }
+    .r8-fr-q { font-size: 12px; font-weight: 500; color: var(--muted); letter-spacing: .04em; margin-bottom: 8px; }
+    .r8-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+    .r8-steps.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .r8-steps button { min-height: 44px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); font-family: var(--font-mono); font-size: 13px; font-weight: 500; color: var(--ink-2); display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; transition: all .12s var(--ease-snap); }
+    .r8-steps button:hover { border-color: var(--r8-acc); }
+    .r8-steps button.under { background: var(--r8-soft); border-color: var(--r8-mid); color: var(--r8-acc); }
+    .r8-steps button.on { background: var(--r8-acc); border-color: var(--r8-acc); color: #fff; }
+    .r8-steps button.on.zero { background: var(--surface); border-color: var(--ink); color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+    .r8-fr-dates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+    .r8-fr-late { margin-top: 12px; font-size: 12.5px; color: var(--negative); }
+    .r8-fz-warn { margin-top: 12px; font-size: 12.5px; color: var(--r8-amber); background: var(--r8-amber-soft); border-radius: 8px; padding: 9px 12px; }
+    /* uređivanje faza */
+    .r8-fe-head, .r8-fe-row { display: grid; grid-template-columns: 60px minmax(0, 1fr) 84px 36px; gap: 8px; align-items: center; }
+    .r8-fe-head { font-size: 10.5px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); padding: 0 0 8px; }
+    .r8-fe-head span:first-child { grid-column: 2; }
+    .r8-fe-row { margin-bottom: 8px; }
+    .r8-fe-row .input { min-height: 42px; }
+    .r8-fe-move { display: flex; gap: 2px; }
+    .r8-fe-move button, .r8-fe-del { width: 29px; height: 42px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); }
+    .r8-fe-del { width: 36px; }
+    .r8-fe-move button:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
+    .r8-fe-move button:disabled { opacity: .25; cursor: default; }
+    .r8-fe-del:hover { background: var(--negative-soft); color: var(--negative); }
+    .r8-fe-udio { position: relative; }
+    .r8-fe-udio .input { padding-right: 28px; text-align: right; font-family: var(--font-mono); }
+    .r8-fe-udio span { position: absolute; right: 11px; top: 50%; transform: translateY(-50%); font-size: 12px; color: var(--muted); pointer-events: none; }
+    .r8-fe-udio .r8-fe-ul { display: none; }
+    .r8-fe-empty { font-size: 13.5px; color: var(--muted); padding: 4px 0 12px; }
+    .r8-fe-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+    .r8-fe-sum { margin-left: auto; font-size: 12.5px; color: var(--muted); }
+    .r8-fe-sum.off { color: var(--r8-amber); }
+    .r8-fe-tpl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--line); font-size: 12.5px; color: var(--muted); }
+    /* naplata */
+    .r8-ob { border: 1px solid var(--line); border-radius: var(--radius-md); overflow: hidden; }
+    .r8-or { border-bottom: 1px solid var(--line); }
+    .r8-or:last-child { border-bottom: none; }
+    .r8-or-line { display: flex; align-items: center; gap: 10px; padding-right: 12px; }
+    .r8-or-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; text-align: left; padding: 10px 0 10px 14px; min-height: 56px; }
+    .r8-or-line:hover, .r8-or.open > .r8-or-line { background: var(--surface-2); }
+    .r8-or-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--line-strong); }
+    .r8-or.rijeseno .r8-or-dot { background: var(--positive); border-color: var(--positive); }
+    .r8-or.dospjelo .r8-or-dot { background: var(--r8-info); border-color: var(--r8-info); }
+    .r8-or-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .r8-or-name { font-size: 14.5px; font-weight: 500; line-height: 1.3; }
+    .r8-or-name .mono { color: var(--muted); font-size: 13px; margin-left: 6px; font-weight: 500; }
+    .r8-or-when { font-size: 12px; color: var(--muted); }
+    .r8-or-panel { padding: 8px 14px 16px 36px; background: var(--surface-2); display: grid; grid-template-columns: minmax(0, 1.4fr) 92px; gap: 10px; }
+    .r8-or-panel .full { grid-column: 1 / -1; }
+    .r8-or-panel .input, .r8-or-panel .select { min-height: 42px; }
+    .r8-or-acts { grid-column: 1 / -1; display: flex; gap: 8px; flex-wrap: wrap; justify-content: space-between; }
+    .r8-ob-sum { margin-top: 12px; }
+    .r8-ob-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--line); }
+    .r8-ob-bar i { display: block; height: 100%; }
+    .r8-ob-bar .b-rijeseno { background: var(--positive); }
+    .r8-ob-bar .b-dospjelo { background: var(--r8-info); }
+    .r8-ob-leg { display: flex; gap: 6px 16px; flex-wrap: wrap; margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .r8-ob-leg b { font-family: var(--font-mono); font-weight: 600; color: var(--ink-2); word-spacing: -.26em; }
+    .r8-ob-leg .off { color: var(--r8-amber); }
+    .r8-danger { display: flex; gap: 8px; flex-wrap: wrap; justify-content: space-between; margin-top: 6px; }
+
+    /* prozori ovog taba */
+    .r8-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .r8-form .full { grid-column: 1 / -1; }
+    .r8-form .field { min-width: 0; }
+    .r8-form .input, .r8-form .select { min-height: 42px; }
+    .r8-tpl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .r8-tpl-opt { display: flex; flex-direction: column; gap: 2px; text-align: left; border: 1px solid var(--line-strong); border-radius: 10px; padding: 10px 11px; min-height: 62px; transition: all .12s var(--ease-snap); }
+    .r8-tpl-opt b { font-size: 13.5px; font-weight: 600; line-height: 1.25; }
+    .r8-tpl-opt span { font-size: 11.5px; color: var(--muted); line-height: 1.3; }
+    .r8-tpl-opt:hover { border-color: var(--r8-acc); }
+    .r8-tpl-opt.on { border-color: var(--r8-acc); background: var(--r8-soft); box-shadow: inset 0 0 0 1px var(--r8-acc); }
+    .r8-sm-list { display: flex; flex-direction: column; gap: 6px; }
+    .r8-sm-opt { display: flex; align-items: center; gap: 12px; text-align: left; border: 1px solid var(--line-strong); border-radius: 10px; padding: 10px 12px; min-height: 46px; font-size: 14.5px; transition: all .12s var(--ease-snap); }
+    .r8-sm-opt .mono { color: var(--muted-2); font-size: 12px; width: 14px; flex: none; text-align: center; }
+    .r8-sm-opt:hover { border-color: var(--r8-acc); }
+    .r8-sm-opt.on { border-color: var(--r8-acc); background: var(--r8-soft); box-shadow: inset 0 0 0 1px var(--r8-acc); }
+    .r8-sm-opt.on .mono { color: var(--r8-acc); }
+    .r8-sm-opt.alt { border-style: dashed; color: var(--ink-2); }
+    .r8-toast button { color: #fff; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; padding: 4px 2px; }
+
+    /* kalendar */
+    .r8-dp { position: fixed; z-index: 120; }
+    .r8-dp-box { width: 300px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 16px; box-shadow: var(--shadow-lg); padding: 14px; }
+    .r8-dp.r8-dp-sheet { inset: 0; background: rgba(10,10,10,.45); display: flex; align-items: flex-end; justify-content: center; animation: fadeIn .18s var(--ease) both; }
+    .r8-dp.r8-dp-sheet .r8-dp-box { width: 100%; max-width: 440px; border-radius: 20px 20px 0 0; border: none; padding: 18px 18px calc(22px + env(safe-area-inset-bottom, 0px)); }
+    .r8-dp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .r8-dp-title { font-family: var(--font-display); font-weight: 500; font-size: 17px; }
+    .r8-dp-nav { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; color: var(--ink-2); }
+    .r8-dp-nav:hover { background: var(--surface-2); }
+    .r8-dp-wd, .r8-dp-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; }
+    .r8-dp-wd span { font-size: 11px; color: var(--muted); text-align: center; padding: 4px 0; font-weight: 500; }
+    .r8-dp-d { height: 36px; border-radius: 9px; font-family: var(--font-mono); font-size: 13px; color: var(--ink); }
+    .r8-dp.r8-dp-sheet .r8-dp-d { height: 44px; font-size: 14.5px; }
+    .r8-dp-d:hover:not(:disabled) { background: var(--r8-soft); }
+    .r8-dp-d.we { color: var(--muted); }
+    .r8-dp-d.today { box-shadow: inset 0 0 0 1.5px var(--r8-acc); }
+    .r8-dp-d.sel { background: var(--r8-acc); color: #fff; }
+    .r8-dp-d:disabled { color: var(--line-strong); cursor: not-allowed; }
+    .r8-dp-foot { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+    .r8-dp-foot .sp { flex: 1; }
+    .r8-dp-foot .btn-sm { min-height: 36px; }
+
+    /* uži zasloni */
+    @media (max-width: 980px) {
+      .r8-lv { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+      .r8-lv-aside { position: static; max-height: none; overflow: visible; }
+      .r8-pc.a { display: flex; flex-direction: column; align-items: stretch; gap: 9px; padding: 15px 14px 13px 18px; }
+      .r8-pc.a .r8-pc-title, .r8-pc.a .r8-pc-now { align-self: stretch; }
+      .r8-pc.a .r8-pc-now { font-size: 14px; }
+      .r8-pc.a .r8-pc-foot { flex-direction: row; align-items: flex-start; justify-content: space-between; gap: 6px 10px; min-width: 0; }
+      .r8-pc.a .r8-pc-date { flex: none; flex-direction: column; align-items: flex-start; row-gap: 3px; }
+      .r8-pc.a .r8-pc-chips { min-width: 0; padding-top: 1px; }
+    }
+    @media (max-width: 760px) {
+      .r8-head { align-items: stretch; flex-direction: column; gap: 14px; margin-bottom: 18px; padding-bottom: 16px; }
+      .r8-head .page-actions { justify-content: space-between; }
+      .r8-views button { min-height: 40px; padding-left: 15px; padding-right: 15px; }
+      .r8-head .btn-primary { min-height: 44px; }
+      .r8-pc-name { font-size: 16px; }
+      .r8-pc-date { font-size: 13px; }
+      .r8-pc.u, .r8-pc.d { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title" "foot" "sub"; row-gap: 6px; padding: 14px 14px 13px; }
+      .r8-pc.u .r8-pc-foot, .r8-pc.d .r8-pc-foot { justify-content: space-between; }
+      .r8-pc-sub { font-size: 13px; }
+      .r8-as-add { width: 36px; height: 36px; }
+      .r8-att-txt { font-size: 13px; }
+      .r8-att-item { padding: 11px 0; }
+      .r8-sheet { width: 100%; }
+      .r8-sheet-backdrop.in .r8-sheet { animation-name: r8SheetUp; }
+      .r8-sheet-head { padding: 12px 14px; }
+      .r8-sheet-name { font-size: 20px; }
+      .r8-sheet-body { padding: 14px 14px calc(40px + env(safe-area-inset-bottom, 0px)); }
+      .r8-sheet .btn-sm { min-height: 40px; }
+      .r8-sheet .input, .r8-sheet .select, .r8-ta, .r8-form .input, .r8-form .select { font-size: 16px; }
+      .r8-df-w .input { font-size: 14px; padding-left: 11px; padding-right: 36px; }
+      .r8-df-b { width: 32px; }
+      .r8-blk { padding: 14px; border-radius: 14px; }
+      .r8-st-pct { font-size: 40px; }
+      .r8-kpi b { font-size: 13.5px; }
+      .r8-fr-panel, .r8-or-panel { padding-left: 14px; }
+      .r8-fr-state { display: none; }
+      .r8-fr-st-m { display: inline; }
+      .r8-fr-plan.only-m { display: block; }
+      .r8-fe-head { display: none; }
+      .r8-fe-row { grid-template-columns: 60px minmax(0, 1fr) 36px; grid-template-areas: "name name name" "move udio del"; row-gap: 6px; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
+      .r8-fe-row .r8-fe-name { grid-area: name; }
+      .r8-fe-row .r8-fe-move { grid-area: move; }
+      .r8-fe-row .r8-fe-udio { grid-area: udio; max-width: 120px; display: flex; align-items: center; gap: 8px; }
+      .r8-fe-row .r8-fe-del { grid-area: del; }
+      .r8-fe-udio .r8-fe-ul { display: inline; position: static; transform: none; font-size: 12px; color: var(--muted); }
+      .r8-tl { --tlr: 60px; }
+      .r8-tl-left { width: 124px; }
+      .r8-tl-lrow, .r8-tl-lh, .r8-tl-lload { padding-left: 10px; padding-right: 8px; }
+      .r8-tl-lname { font-size: 12.5px; line-height: 1.25; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+      .r8-tl-legend { font-size: 11px; }
+      .r8-tl-legend.top { display: none; }
+      .r8-tl-legend.bottom { display: flex; }
+      .r8-tl-tools .btn-sm { min-height: 40px; }
+      .r8-tl-tools .toggle button { min-height: 36px; }
+      .r8-tpl { grid-template-columns: minmax(0, 1fr); }
+      .r8-tpl-opt { min-height: 0; flex-direction: row; align-items: baseline; gap: 8px; }
+      .r8-modal .modal-actions .btn { min-height: 44px; }
+    }
+    @media (max-width: 380px) {
+      .r8-form .r8-date-f { grid-column: 1 / -1; }
+      .r8-fr-dates { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 420px) {
+      .r8-steps { gap: 4px; }
+      .r8-steps button { font-size: 12.5px; }
+      .r8-views button { padding-left: 12px; padding-right: 12px; }
+      .r8-head .btn-primary { padding-left: 13px; padding-right: 13px; }
+    }
+    @media (hover: none) {
+      .r8-pc:hover { border-color: var(--line); box-shadow: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .r8-sheet-backdrop.in, .r8-sheet-backdrop.in .r8-sheet, .r8-dp.r8-dp-sheet { animation: none; }
+    }
+    @media print { #r8-sheet-mount, #r8-pop-mount { display: none !important; } }
+  `;
+  document.head.appendChild(st);
+}
+
 async function boot() {
   injectExtraCss();
   injectObracunCss();
@@ -11497,6 +13654,7 @@ async function boot() {
   injectV5Css();
   injectV6Css();
   injectV7Css();
+  injectV8Css();
   god7Natpisi();
   sp7Init();
   const ucitaj7 = API.load();                 // podaci se učitavaju usporedno s provjerom PIN-a
